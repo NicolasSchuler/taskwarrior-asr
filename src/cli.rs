@@ -408,8 +408,8 @@ pub enum Command {
 
     /// Your open tasks, with one-key actions.
     ///
-    /// Shows your open tasks, active and overdue first, and acts on them with single keys. With
-    /// `--plain`, or with its output redirected, it prints a list instead.
+    /// Shows your open tasks grouped by due date, active and overdue ones first, and acts on them
+    /// with single keys. With `--plain`, or with its output redirected, it prints a list instead.
     #[command(visible_alias = "focus", after_help = TODAY_EXAMPLES)]
     Today(TodayArgs),
 

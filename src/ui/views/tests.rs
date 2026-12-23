@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Local, TimeZone};
 
 use super::answer::*;
 use super::capture::*;
@@ -367,37 +367,28 @@ fn long_review_cards_wrap_under_their_own_text() {
     }
 }
 
-/// Today and Triage rows and the receipt wrap beneath their own text in the terminal;
-/// the printed Today list and a receipt written to a pipe keep one row per task.
+/// A Today row stays on one line and gives up the end of its title; a Triage card and a receipt
+/// wrap beneath their own text. The printed Today list and a receipt written to a pipe keep one
+/// row per task.
 #[test]
-fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
+fn long_titles_are_cut_or_wrapped_in_the_terminal_and_stay_whole_when_printed() {
     let mut task = stale_task(3);
     task.description = LONG_TASK.into();
     task.priority = Some("H".into());
     task.tags = vec!["writing".into()];
     let tasks = vec![task, stale_task(4)];
-    let view = |selected| TodayView {
-        tasks: &tasks,
-        waiting_count: 0,
-        scope: "paper",
-        selected,
-        show_project: false,
-        status: None,
-        viewport_rows: 12,
-        ..TodayView::default()
-    };
-    let today = render_today_frame(&view(Some(0)), RenderEnv::plain(50));
+    let view = today_view(&tasks, 0);
+    let today = render_today_selection(&view, RenderEnv::plain(50)).lines;
     // Without colour the selection is marked with `>`.
     let row = today.iter().position(|l| l.starts_with('>')).unwrap();
     assert_eq!(
-        today[row..row + 3],
+        today[row..row + 2],
         [
-            ">   #3   Write the related work section for the",
-            "         workshop paper draft  P:H  #writing",
-            "    #4   Task number 4",
+            ">  #3  Write the related work section for the …  H",
+            "   #4  Task number 4",
         ]
     );
-    let printed = render_today_frame(&view(None), RenderEnv::plain(50));
+    let printed = render_today_list(&tasks, 0, "paper", false, RenderEnv::plain(50));
     assert!(
         printed.contains(
             &"    #3   Write the related work section for the workshop paper draft  P:H  #writing"
@@ -413,7 +404,7 @@ fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
         [
             "  #3  Write the related work section for the",
             "      workshop paper draft",
-            "      proj:paper  P:H  #writing",
+            "      priority H  #writing",
         ]
     );
 
@@ -457,7 +448,7 @@ fn long_task_rows_wrap_in_the_terminal_and_stay_whole_when_printed() {
                 color,
                 ..RenderEnv::plain(width)
             };
-            let mut rows = render_today_frame(&view(Some(0)), env);
+            let mut rows = render_today_selection(&view, env).lines;
             rows.extend(render_triage_frame(&triage_view(&tasks, 0, None), env));
             rows.extend(
                 render_permanent_receipt(&committed, "finding", None, env)
@@ -771,20 +762,8 @@ fn pills_are_separated_by_two_spaces_in_every_view() {
     let mut task = stale_task(1);
     task.priority = Some("H".into());
     task.tags = vec!["a".into(), "b".into()];
-    let today = render_today_frame(
-        &TodayView {
-            tasks: std::slice::from_ref(&task),
-            waiting_count: 0,
-            scope: "all projects",
-            selected: None,
-            show_project: true,
-            status: None,
-            viewport_rows: 5,
-            ..TodayView::default()
-        },
-        RenderEnv::plain(200),
-    )
-    .join("\n");
+    let tasks = std::slice::from_ref(&task);
+    let today = render_today_list(tasks, 0, "all projects", true, RenderEnv::plain(200)).join("\n");
     assert!(
         today.contains("Task number 1  proj:paper  P:H  #a  #b"),
         "{today}"
@@ -936,28 +915,20 @@ fn findings_table_today_triage_and_digest_views_render_cleanly() {
     );
     assert_eq!(whole.lines().count(), 4, "{whole}");
 
-    let today = render_today_frame(
-        &TodayView {
-            tasks: &sample,
-            waiting_count: 2,
-            scope: "paper",
-            selected: Some(0),
-            show_project: false,
-            status: None,
-            viewport_rows: 12,
-            ..TodayView::default()
-        },
-        RenderEnv::plain(160),
-    )
-    .join("\n");
-    assert!(today.contains("◆ taskvoice today"));
-    assert!(today.contains("2 waiting"));
-    assert!(today.contains("#7"));
+    let view = TodayView {
+        waiting_count: 2,
+        ..today_view(&sample, 0)
+    };
+    let today = render_today_selection(&view, RenderEnv::plain(160)).lines;
+    assert_eq!(today[0], "◆ Today  [paper] · 1 open · 2 waiting");
+    assert!(today.join("\n").contains("#7"));
 
     let triage =
         render_triage_frame(&triage_view(&sample, 0, None), RenderEnv::plain(160)).join("\n");
-    assert!(triage.contains("taskvoice triage"));
-    assert!(triage.contains("1/1"));
+    assert!(
+        triage.starts_with("◆ Triage  [paper] · 1 of 1\n"),
+        "{triage}"
+    );
 
     let digest = render_digest_markdown(&DigestReport {
         completed: &sample,
@@ -1000,21 +971,8 @@ fn today_plain_renders_15_rows_review_resets_skip_and_digest_sanitizes_summary()
         })
         .collect();
 
-    // The plain render (`selected: None`) does not panic on more than 12 tasks and shows all 15.
-    let plain = render_today_frame(
-        &TodayView {
-            tasks: &tasks,
-            waiting_count: 1,
-            scope: "paper",
-            selected: None,
-            show_project: false,
-            status: None,
-            viewport_rows: 12,
-            ..TodayView::default()
-        },
-        RenderEnv::plain(80),
-    )
-    .join("\n");
+    // The printed list has no window: it shows every task.
+    let plain = render_today_list(&tasks, 1, "paper", false, RenderEnv::plain(80)).join("\n");
     for n in 1..=15 {
         assert!(
             plain.contains(&format!("Task number {n}")),
@@ -1055,7 +1013,18 @@ fn triage_view<'a>(
         index,
         scope: "paper",
         status,
-        prompt: None,
+        footer: Footer::Keys,
+    }
+}
+
+/// Today in the `paper` project with `tasks[selected]` selected, in a terminal of 24 rows.
+fn today_view(tasks: &[TwTask], selected: usize) -> TodayView<'_> {
+    TodayView {
+        tasks,
+        scope: "paper",
+        selected,
+        rows: 24,
+        ..TodayView::default()
     }
 }
 
@@ -1122,51 +1091,51 @@ fn today_and_triage_keep_the_selected_task_visible_after_wrapping_and_resize() {
             task
         })
         .collect();
-    let question = StatusMessage::confirmation("[y] delete selected task?");
     for selected in [15, 14, 8, 0] {
-        let today = render_today_selection(
-            &TodayView {
-                tasks: &tasks,
-                waiting_count: 0,
-                scope: "paper",
-                selected: Some(selected),
+        let frames = |width: u16| {
+            let env = RenderEnv {
+                color: true,
+                ..RenderEnv::plain(usize::from(width))
+            };
+            let today = TodayView {
                 show_project: true,
-                status: Some(&question),
-                viewport_rows: today_viewport_rows(24),
-                ..TodayView::default()
-            },
-            RenderEnv {
-                now: Local::now(),
-                width: 80,
-                color: true,
-                animations: false,
-            },
-        );
-        let triage = render_triage_selection(
-            &triage_view(&tasks, selected, Some(&question)),
-            RenderEnv {
-                now: Local::now(),
-                width: 80,
-                color: true,
-                animations: false,
-            },
-        );
-        // Long descriptions wrap onto rows of their own, so the name ends its row.
-        let number = (selected + 1).to_string();
-        let names = |line: &str| {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            words.windows(2).any(|w| w == ["Target", number.as_str()])
+                footer: Footer::ConfirmDelete,
+                ..today_view(&tasks, selected)
+            };
+            let triage = TriageView {
+                footer: Footer::ConfirmDelete,
+                ..triage_view(&tasks, selected, None)
+            };
+            (
+                render_today_selection(&today, env),
+                render_triage_selection(&triage, env),
+            )
         };
+        let badge = format!("#{} ", selected + 1);
+        let names = |line: &str| line.contains(&badge) && !line.contains("Delete");
+        // The frame of the old width right after a resize, and the one drawn for the new width.
+        let (today, triage) = frames(80);
         for size in [(80, 24), (40, 8), (24, 6), (50, 20)] {
-            let list = measured_selection(&today, size);
-            let card = measured_selection(&triage, size);
-            assert!(
-                list.lines()
-                    .any(|line| line.starts_with('▸') && names(line)),
-                "{list}"
-            );
-            assert!(card.lines().any(names), "{card}");
-            assert!(list.contains("[y]") && card.contains("[y]"));
+            let (resized_today, resized_triage) = frames(size.0);
+            for list in [&today, &resized_today] {
+                let list = measured_selection(list, size);
+                assert!(
+                    list.lines()
+                        .any(|line| line.starts_with('▸') && names(line)),
+                    "{list}"
+                );
+            }
+            for card in [&triage, &resized_triage] {
+                let card = measured_selection(card, size);
+                assert!(card.lines().any(names), "{card}");
+            }
+            // The question names the task and keeps its answers in every window.
+            for frame in [&resized_today, &resized_triage] {
+                let frame = measured_selection(frame, size);
+                let question = format!("⚠ Delete #{} T", selected + 1);
+                assert!(frame.contains(&question), "{size:?} {frame}");
+                assert!(frame.contains("[y] yes · [Esc]"), "{size:?} {frame}");
+            }
         }
         for size in [(10, 4), (80, 2), (23, 12)] {
             assert!(!today.layout(size).can_act);
@@ -1295,19 +1264,7 @@ fn hint_bars(width: usize) -> Vec<(&'static str, String, Vec<&'static str>)> {
     let tasks: Vec<TwTask> = (1..=3).map(stale_task).collect();
     bars.push((
         "today",
-        last(render_today_frame(
-            &TodayView {
-                tasks: &tasks,
-                waiting_count: 0,
-                scope: "paper",
-                selected: Some(0),
-                show_project: false,
-                status: None,
-                viewport_rows: 12,
-                ..TodayView::default()
-            },
-            RenderEnv::plain(width),
-        )),
+        last(render_today_selection(&today_view(&tasks, 0), RenderEnv::plain(width)).lines),
         vec!["[d] done", "[q] quit", "[?]"],
     ));
     bars.push((
@@ -1591,37 +1548,25 @@ fn layout_follows_the_terminal_size() {
     assert_eq!(review_visible_cards(10), 2);
     assert_eq!(review_visible_cards(24), 5);
     assert_eq!(review_visible_cards(60), 17);
-    assert_eq!(today_viewport_rows(10), 3);
-    assert_eq!(today_viewport_rows(24), 16);
-    assert_eq!(today_viewport_rows(50), 42);
     assert_eq!(responsive_waveform_width(20), 4);
     assert_eq!(responsive_waveform_width(40), 22);
     assert_eq!(responsive_waveform_width(60), 42);
     assert_eq!(responsive_waveform_width(200), 48);
 
-    // The Today view shows as many tasks as its viewport holds, and fits the terminal.
+    // The Today view fills the terminal, but for the row the cursor rests on.
     let tasks: Vec<TwTask> = (1..=60).map(stale_task).collect();
     for rows in [10, 24, 50] {
-        let frame = render_today_frame(
-            &TodayView {
-                tasks: &tasks,
-                waiting_count: 0,
-                scope: "paper",
-                selected: Some(0),
-                show_project: false,
-                status: Some(&StatusMessage::information("✓ completed Task number 0")),
-                viewport_rows: today_viewport_rows(rows),
-                ..TodayView::default()
-            },
-            RenderEnv::plain(80),
-        );
-        let shown = frame
-            .iter()
-            .filter(|l| l.contains("Task number") && !l.contains("completed"))
-            .count();
-        assert_eq!(shown, today_viewport_rows(rows), "{rows} rows");
-        if rows >= 24 {
-            assert!(frame.len() < rows, "{rows} rows: {} lines", frame.len());
+        for status in [
+            None,
+            Some(&StatusMessage::information("✓ Done: Task number 0")),
+        ] {
+            let view = TodayView {
+                status,
+                rows,
+                ..today_view(&tasks, 0)
+            };
+            let frame = render_today_selection(&view, RenderEnv::plain(80)).lines;
+            assert_eq!(frame.len(), rows - 1, "{frame:#?}");
         }
     }
 }
@@ -1630,29 +1575,24 @@ fn layout_follows_the_terminal_size() {
 fn status_line_severity_shows_without_colour() {
     let render = |msg: StatusMessage| render_status_line(&msg, false);
     assert_eq!(
-        render(StatusMessage::information("✓ completed Write intro")),
-        "  ✓ completed Write intro"
+        render(StatusMessage::information("✓ Done: Write intro")),
+        "  ✓ Done: Write intro"
     );
     assert_eq!(
-        render(StatusMessage::warning("deferred (annotation failed)")),
-        "  ⚠ deferred (annotation failed)"
+        render(StatusMessage::warning(
+            "Done: Write intro (annotation failed)"
+        )),
+        "  ⚠ Done: Write intro (annotation failed)"
     );
     assert_eq!(
         render(StatusMessage::error("task exited with 1")),
         "  error: task exited with 1"
-    );
-    assert_eq!(
-        render(StatusMessage::confirmation(
-            "Delete #3? Press [y] to confirm"
-        )),
-        "  ? Delete #3? Press [y] to confirm"
     );
     // With colour each severity has its own colour too.
     let coloured: Vec<String> = [
         StatusMessage::information("x"),
         StatusMessage::warning("x"),
         StatusMessage::error("x"),
-        StatusMessage::confirmation("x"),
     ]
     .into_iter()
     .map(|m| render_status_line(&m, true))
@@ -1660,7 +1600,6 @@ fn status_line_severity_shows_without_colour() {
     assert!(coloured[0].contains("\x1b[39mx"));
     assert!(coloured[1].contains("\x1b[33m⚠\x1b[0m \x1b[39mx"));
     assert!(coloured[2].contains("\x1b[31merror:\x1b[0m \x1b[39mx"));
-    assert!(coloured[3].contains("\x1b[36m?\x1b[0m \x1b[1;39mx"));
     // A leading glyph carries the colour of information; the sentence does not.
     assert_eq!(
         render_status_line(&StatusMessage::information("✓ completed #3"), true),
@@ -1922,10 +1861,10 @@ fn review_cards_show_existing_task_description_instead_of_uuid_prefix() {
     );
 }
 
-/// Enter in Today opens the selected task's details under its row: every note, the tags
-/// the row has no room for, when it was added and since when it is active.
+/// Enter in Today opens the selected task's details under its row: what the row leaves out, such
+/// as the whole title, the exact date, the project and the tags, and every note.
 #[test]
-fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task() {
+fn todays_details_show_what_the_row_of_the_selected_task_leaves_out() {
     use chrono::TimeZone;
     let now = Local
         .with_ymd_and_hms(2026, 12, 22, 18, 0, 0)
@@ -1950,22 +1889,23 @@ fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task(
     noted.start = Some(utc(17, 22));
     let mut bare = stale_task(2);
     bare.entry = Some(utc(8, 22));
-    let tasks = [noted, bare];
+    let mut long = stale_task(3);
+    long.description = format!("{LONG_TASK} and send it to everyone who asked for it");
+    long.project = Some("paper.talk".into());
+    long.due = Some(utc(17, 21));
+    long.priority = Some("M".into());
+    long.modified = Some(utc(8, 19));
+    let tasks = [noted, bare, long];
     let frame = |selected| {
-        render_today_frame(
-            &TodayView {
-                tasks: &tasks,
-                scope: "paper",
-                selected: Some(selected),
-                viewport_rows: 10,
-                details: true,
-                ..TodayView::default()
-            },
-            RenderEnv {
-                now,
-                ..RenderEnv::plain(80)
-            },
-        )
+        let view = TodayView {
+            details: true,
+            ..today_view(&tasks, selected)
+        };
+        let env = RenderEnv {
+            now,
+            ..RenderEnv::plain(80)
+        };
+        render_today_selection(&view, env).lines
     };
     let first = frame(0);
     let row = first
@@ -1975,8 +1915,8 @@ fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task(
     assert_eq!(
         first[row + 1..row + 3],
         [
-            "         ↳ Checked with Ana",
-            "         #a  #b  #c  #d  added Tue Dec 1 · active since 17:05",
+            "       active since 17:05 · added Tue Dec 1  #a  #b  #c  #d",
+            "       ↳ Checked with Ana",
         ],
         "{first:#?}"
     );
@@ -1985,34 +1925,35 @@ fn todays_details_show_the_notes_the_hidden_tags_and_dates_of_the_selected_task(
         .iter()
         .position(|l| l.contains("Task number 2"))
         .unwrap();
-    assert_eq!(second[row + 1], "         no notes · added today");
+    assert_eq!(second[row + 1], "       added today");
     // Only the selected task shows its details.
     assert!(!second.iter().any(|l| l.contains("Checked with Ana")));
+    let third = frame(2);
+    let row = third.iter().position(|l| l.starts_with('>')).unwrap();
+    assert_eq!(
+        third[row..row + 5],
+        [
+            ">  #3  Write the related work section for the workshop paper dra…  yesterday   M",
+            "       Write the related work section for the workshop paper draft and send it",
+            "       to everyone who asked for it",
+            "       overdue since Mon Dec 21 17:05 · untouched 3 days · project paper.talk",
+            "       priority M",
+        ],
+        "{third:#?}"
+    );
 }
 
-/// A task bugwarrior linked to an issue shows the issue on its row, and its address
-/// in Today's details and on its Triage card; an unsafe address is never shown.
 #[test]
 fn the_selected_row_is_reverse_video_and_never_looks_like_an_active_one() {
     let mut active = stale_task(1);
     active.start = Some("20261222T080000Z".into());
     let tasks = [active, stale_task(2)];
     let frame = |selected| {
-        render_today_frame(
-            &TodayView {
-                tasks: &tasks,
-                scope: "paper",
-                selected: Some(selected),
-                viewport_rows: 10,
-                ..TodayView::default()
-            },
-            RenderEnv {
-                now: Local::now(),
-                width: 80,
-                color: true,
-                animations: false,
-            },
-        )
+        let env = RenderEnv {
+            color: true,
+            ..RenderEnv::plain(80)
+        };
+        render_today_selection(&today_view(&tasks, selected), env).lines
     };
     let row = |lines: &[String], n: u64| {
         let name = format!("Task number {n}");
@@ -2040,36 +1981,40 @@ fn the_selected_row_is_reverse_video_and_never_looks_like_an_active_one() {
     assert!(!row(&first, 2).contains("\x1b[7m"), "{first:#?}");
 }
 
+/// A task bugwarrior linked to an issue shows the issue in the printed list, and with its address
+/// in Today's details and on its Triage card; an unsafe address is never shown.
 #[test]
-fn issue_links_show_on_the_row_in_the_details_and_on_the_triage_card() {
+fn issue_links_show_in_the_printed_list_the_details_and_on_the_triage_card() {
     let mut linked = stale_task(1);
     linked.githuburl = Some("https://github.com/acme/tokenizer/issues/12".into());
     linked.jiraid = Some("PROJ-7".into());
     let mut unsafe_link = stale_task(2);
     unsafe_link.githuburl = Some("javascript:alert(1)".into());
     let tasks = [linked, unsafe_link];
-    let today = render_today_frame(
-        &TodayView {
-            tasks: &tasks,
-            scope: "paper",
-            selected: Some(0),
-            viewport_rows: 10,
-            details: true,
-            ..TodayView::default()
-        },
-        RenderEnv::plain(60),
+    let printed = render_today_list(&tasks, 0, "paper", false, RenderEnv::plain(60)).join("\n");
+    assert!(
+        printed.contains("Task number 1  ↗ acme/tokenizer#12"),
+        "{printed}"
     );
+    assert!(!printed.contains("javascript"), "{printed}");
+    let details = |selected| {
+        let view = TodayView {
+            details: true,
+            ..today_view(&tasks, selected)
+        };
+        render_today_selection(&view, RenderEnv::plain(60)).lines
+    };
+    let today = details(0);
     let row = today
         .iter()
         .position(|l| l.contains("Task number 1"))
         .unwrap();
-    assert!(today[row].ends_with("↗ acme/tokenizer#12"), "{today:#?}");
     assert_eq!(
         today[row + 1..row + 4],
         [
-            "         ↗ GitHub acme/tokenizer#12",
-            "           https://github.com/acme/tokenizer/issues/12",
-            "         ↗ Jira PROJ-7",
+            "       ↗ GitHub acme/tokenizer#12",
+            "         https://github.com/acme/tokenizer/issues/12",
+            "       ↗ Jira PROJ-7",
         ],
         "{today:#?}"
     );
@@ -2081,24 +2026,14 @@ fn issue_links_show_on_the_row_in_the_details_and_on_the_triage_card() {
         ),
         "{triage:#?}"
     );
-    let today = render_today_frame(
-        &TodayView {
-            tasks: &tasks,
-            scope: "paper",
-            selected: Some(1),
-            viewport_rows: 10,
-            details: true,
-            ..TodayView::default()
-        },
-        RenderEnv::plain(60),
-    );
+    let today = details(1);
     let row = today
         .iter()
         .position(|l| l.contains("Task number 2"))
         .unwrap();
     assert_eq!(
         today[row..row + 2],
-        [">   #2   Task number 2", "         no notes"]
+        [">  #2  Task number 2", "       no details"]
     );
     let triage = render_triage_frame(&triage_view(&tasks, 1, None), RenderEnv::plain(80));
     for frame in [today, triage] {
@@ -2123,15 +2058,11 @@ fn the_prompt_row_fits_and_shows_the_cursor_where_it_is() {
     let prompt_row = |edit: &crate::ui::line_edit::LineEdit, width: usize| -> String {
         let frame = render_today_selection(
             &TodayView {
-                tasks: &tasks,
-                scope: "paper",
-                selected: Some(0),
-                viewport_rows: 10,
-                prompt: Some(PromptLine {
+                footer: Footer::Prompt(PromptLine {
                     label: "Note for #3",
                     edit,
                 }),
-                ..TodayView::default()
+                ..today_view(&tasks, 0)
             },
             RenderEnv::plain(width),
         );
@@ -2144,7 +2075,7 @@ fn the_prompt_row_fits_and_shows_the_cursor_where_it_is() {
     let wide = prompt_row(&edit, 80);
     assert_eq!(
         wide,
-        "  ✎ Note for #3: Checked with Ana▏  Enter save · Esc cancel"
+        "  ✎ Note for #3: Checked with Ana▏  [Enter] save · [Esc] discard"
     );
     edit.handle(&crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Home,
@@ -2153,5 +2084,533 @@ fn the_prompt_row_fits_and_shows_the_cursor_where_it_is() {
     let narrow = prompt_row(&edit, 30);
     assert!(display_width(&narrow) <= 30, "{narrow:?}");
     assert!(narrow.contains("▏Checked"), "{narrow:?}");
-    assert!(!narrow.contains("Enter save"), "{narrow:?}");
+    assert!(!narrow.contains("[Enter]"), "{narrow:?}");
+}
+
+/// Wednesday, December 23 2026 at `hour`:`minute`.
+fn wednesday(hour: u32, minute: u32) -> DateTime<Local> {
+    at((2026, 12, 23), (hour, minute, 0))
+}
+
+fn at((year, month, day): (i32, u32, u32), (h, m, s): (u32, u32, u32)) -> DateTime<Local> {
+    Local
+        .with_ymd_and_hms(year, month, day, h, m, s)
+        .single()
+        .unwrap()
+}
+
+/// How Taskwarrior stores `at`.
+fn stored(at: DateTime<Local>) -> String {
+    at.with_timezone(&chrono::Utc)
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string()
+}
+
+fn due_task(n: u64, due: DateTime<Local>) -> TwTask {
+    TwTask {
+        due: Some(stored(due)),
+        ..stale_task(n)
+    }
+}
+
+fn plain_at(now: DateTime<Local>, width: usize) -> RenderEnv {
+    RenderEnv {
+        now,
+        ..RenderEnv::plain(width)
+    }
+}
+
+/// The groups follow the clock to the second: a task due earlier today is overdue, one due now is
+/// not yet, and the next seven days end with the seventh.
+#[test]
+fn todays_groups_follow_the_due_date_and_the_clock() {
+    use TodayGroup::{Active, Later, NextSevenDays, NoDate, Overdue, Today};
+    let now = wednesday(10, 0);
+    let midnight = wednesday(0, 0);
+    for (now, due, group) in [
+        (now, at((2026, 12, 22), (12, 0, 0)), Overdue),
+        (now, midnight, Overdue),
+        (now, at((2026, 12, 23), (9, 59, 59)), Overdue),
+        (now, now, Today),
+        (now, at((2026, 12, 23), (23, 59, 59)), Today),
+        (now, at((2026, 12, 24), (0, 0, 0)), NextSevenDays),
+        (now, at((2026, 12, 30), (23, 59, 59)), NextSevenDays),
+        (now, at((2026, 12, 31), (0, 0, 0)), Later),
+        (now, at((2028, 1, 27), (12, 0, 0)), Later),
+        (midnight, at((2026, 12, 22), (23, 59, 59)), Overdue),
+        (midnight, midnight, Today),
+        (midnight, at((2026, 12, 30), (0, 0, 0)), NextSevenDays),
+    ] {
+        let mut task = due_task(1, due);
+        assert_eq!(TodayGroup::of(&task, now), group, "{due} at {now}");
+        // A task that waited until a date that has passed is in the group of its due date.
+        task.wait = Some(stored(at((2026, 12, 20), (0, 0, 0))));
+        assert_eq!(TodayGroup::of(&task, now), group, "{due} at {now}");
+        // An active task is in the first group whatever its date.
+        task.start = Some(stored(at((2026, 12, 21), (8, 0, 0))));
+        assert_eq!(TodayGroup::of(&task, now), Active);
+    }
+    assert_eq!(TodayGroup::of(&stale_task(1), now), NoDate);
+    let mut unreadable = stale_task(1);
+    unreadable.due = Some("someday".into());
+    assert_eq!(TodayGroup::of(&unreadable, now), NoDate);
+}
+
+/// Tasks for every group in an order that has nothing to do with the groups: `(title, due,
+/// urgency)`.
+fn tasks_for_every_group() -> Vec<TwTask> {
+    let mut tasks: Vec<TwTask> = [
+        ("No date, calm", None, 1.0),
+        ("Much later", Some(at((2028, 1, 27), (12, 0, 0))), 9.0),
+        ("Friday", Some(at((2026, 12, 25), (12, 0, 0))), 2.0),
+        ("This afternoon", Some(wednesday(15, 30)), 1.0),
+        ("No date, urgent", None, 8.0),
+        ("Tomorrow, calm", Some(at((2026, 12, 24), (12, 0, 0))), 1.0),
+        ("This morning", Some(wednesday(9, 0)), 1.0),
+        (
+            "Tomorrow, urgent",
+            Some(at((2026, 12, 24), (12, 0, 0))),
+            7.0,
+        ),
+        ("Last week", Some(at((2026, 12, 16), (12, 0, 0))), 1.0),
+        ("Running", Some(at((2027, 1, 4), (12, 0, 0))), 1.0),
+        ("This evening", Some(at((2026, 12, 23), (23, 59, 59))), 5.0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|((title, due, urgency), n)| TwTask {
+        description: title.into(),
+        due: due.map(stored),
+        urgency: Some(urgency),
+        ..stale_task(n)
+    })
+    .collect();
+    tasks[9].start = Some(stored(wednesday(8, 37)));
+    tasks
+}
+
+#[test]
+fn today_shows_each_group_once_ordered_by_date_and_then_urgency() {
+    let now = wednesday(10, 0);
+    let mut tasks = tasks_for_every_group();
+    tasks[0].priority = Some("H".into());
+    arrange_today(&mut tasks, now);
+    let frame = render_today_selection(&today_view(&tasks, 0), plain_at(now, 80)).lines;
+    assert_eq!(
+        frame,
+        [
+            "◆ Today  [paper] · 11 open",
+            "",
+            "  Active",
+            ">  #10  Running  ▶ 1h 23m  Mon Jan 4",
+            "  Overdue",
+            "   #9   Last week          7 days ago",
+            "   #7   This morning       today 09:00",
+            "  Today",
+            "   #4   This afternoon     today 15:30",
+            "   #11  This evening       today",
+            "  Next 7 days",
+            "   #8   Tomorrow, urgent   tomorrow",
+            "   #6   Tomorrow, calm     tomorrow",
+            "   #3   Friday             Friday",
+            "  Later",
+            "   #2   Much later         Jan 27 2028",
+            "  No date",
+            "   #5   No date, urgent",
+            "   #1   No date, calm                    H",
+            "",
+            "  [Enter] details · [s] stop · [d] done · [w] wait · [q] quit · [?] more",
+        ],
+        "{frame:#?}"
+    );
+    // Groups without a task are left out.
+    let some: Vec<TwTask> = [2, 10]
+        .map(|n| tasks.iter().find(|t| t.id == Some(n)).unwrap().clone())
+        .to_vec();
+    let frame = render_today_selection(&today_view(&some, 0), plain_at(now, 80)).lines;
+    let headings: Vec<&String> = frame.iter().filter(|l| is_heading(l)).collect();
+    assert_eq!(headings, ["  Later", "  Active"]);
+}
+
+/// Whether a row of the Today view is a group's heading.
+fn is_heading(row: &str) -> bool {
+    let names = [
+        "Active",
+        "Overdue",
+        "Today",
+        "Next 7 days",
+        "Later",
+        "No date",
+    ];
+    names.contains(&row.trim())
+}
+
+/// The list is only arranged when it is read again, while the groups follow the clock: tasks
+/// that become overdue on the open screen never tear a group apart.
+#[test]
+fn todays_order_stays_right_while_time_passes() {
+    let mut tasks = tasks_for_every_group();
+    arrange_today(&mut tasks, wednesday(10, 0));
+    for hours in 0..24 * 30 {
+        let later = wednesday(10, 0) + chrono::Duration::hours(hours);
+        assert!(
+            tasks.iter().map(|t| TodayGroup::of(t, later)).is_sorted(),
+            "after {hours} hours"
+        );
+    }
+}
+
+/// Dates and priorities stay in their columns whatever the titles are made of, no row is wider
+/// than the window, and in a narrow one the title gives way, not the date.
+#[test]
+fn todays_dates_stay_in_their_column_at_every_width() {
+    let now = wednesday(10, 0);
+    let titles = [
+        "Short",
+        "Compare the two tokenizer outputs on the held-out set and write down every difference",
+        "東京の会議のスライドを準備して、来週までに全員に送る",
+        "👩‍💻 Pair on the loader fix 👩‍💻 and write up what came out of it for the team",
+        "e\u{301}te\u{301} Prüfungsplan für Jörg überarbeiten",
+    ];
+    let projects = [
+        "paper",
+        "home",
+        "paper.talk",
+        "東京",
+        "a.very.long.project.name",
+    ];
+    let mut tasks: Vec<TwTask> = titles
+        .iter()
+        .zip(projects)
+        .zip(1..)
+        .map(|((title, project), n)| TwTask {
+            description: (*title).into(),
+            project: Some(project.into()),
+            priority: Some("H".into()),
+            ..due_task(n, at((2026, 12, 24), (12, 0, 0)))
+        })
+        .collect();
+    tasks[0].project = None;
+    for width in 24..=130 {
+        for show_project in [false, true] {
+            let view = TodayView {
+                show_project,
+                ..today_view(&tasks, 1)
+            };
+            let frame = render_today_selection(&view, plain_at(now, width)).lines;
+            // But for the key hints, which the renderer cuts below 28 columns.
+            for row in &frame[..frame.len() - 1] {
+                assert!(display_width(row) <= width, "{width}: {row:?}");
+            }
+            let rows: Vec<&String> = frame.iter().filter(|l| l.contains('#')).collect();
+            assert_eq!(rows.len(), tasks.len(), "{frame:#?}");
+            let column = |row: &str, text: &str| {
+                let at = row
+                    .rfind(text)
+                    .unwrap_or_else(|| panic!("{width}: {row:?}"));
+                display_width(&row[..at])
+            };
+            let date = column(rows[0], "tomorrow");
+            assert!(
+                rows.iter().all(|row| column(row, "tomorrow") == date),
+                "{width}: {frame:#?}"
+            );
+            if width >= 30 {
+                assert!(rows.iter().all(|row| row.ends_with(" H")), "{frame:#?}");
+            }
+            // The project shows from 40 columns; below that the details name it.
+            if width >= 40 || !show_project {
+                assert_eq!(
+                    rows[1].contains("home"),
+                    show_project,
+                    "{width}: {frame:#?}"
+                );
+            }
+        }
+    }
+}
+
+/// Wherever the selection is in a list of 60 tasks, it is on the screen with its group's heading
+/// above it, headings stand directly above a task, and the markers count the tasks left out.
+#[test]
+fn a_long_today_list_scrolls_with_its_headings_in_every_window() {
+    let now = wednesday(10, 0);
+    let mut tasks: Vec<TwTask> = (1..=60)
+        .map(|n| match n {
+            1..=2 => TwTask {
+                start: Some(stored(wednesday(9, 0))),
+                ..stale_task(n)
+            },
+            // From twelve days ago to 27 days ahead: every group has tasks.
+            3..=42 => due_task(
+                n,
+                wednesday(12, 0) + chrono::Duration::days(i64::try_from(n).unwrap() - 15),
+            ),
+            _ => stale_task(n),
+        })
+        .collect();
+    arrange_today(&mut tasks, now);
+    let moved = StatusMessage::information(format!("✓ Done: {LONG_TASK}")).with_undo();
+    for (cols, rows) in [(80, 10), (80, 24), (120, 50), (40, 10), (30, 15)] {
+        for selected in 0..tasks.len() {
+            for (status, footer, details) in [
+                (None, Footer::Keys, false),
+                (Some(&moved), Footer::Keys, false),
+                (None, Footer::ConfirmDelete, false),
+                (None, Footer::Keys, true),
+            ] {
+                let view = TodayView {
+                    status,
+                    footer,
+                    details,
+                    rows,
+                    ..today_view(&tasks, selected)
+                };
+                let frame = render_today_selection(&view, plain_at(now, cols));
+                let size = (cols.try_into().unwrap(), rows.try_into().unwrap());
+                let shown = measured_selection(&frame, size);
+                let shown: Vec<&str> = shown.lines().collect();
+                let task = &tasks[selected];
+                let badge = format!(">  #{} ", task.id.unwrap());
+                let at = shown
+                    .iter()
+                    .position(|row| row.starts_with(&badge))
+                    .unwrap_or_else(|| panic!("{cols}x{rows}, {selected}: {shown:#?}"));
+                let is_task = |row: &str| row.contains('#') && !row.contains("Delete");
+                for (n, row) in shown.iter().enumerate().filter(|(_, row)| is_heading(row)) {
+                    assert!(is_task(shown[n + 1]), "{row:?}: {shown:#?}");
+                }
+                let heading = shown[..at].iter().rev().find(|row| is_heading(row));
+                let group = match TodayGroup::of(task, now) {
+                    TodayGroup::Active => "Active",
+                    TodayGroup::Overdue => "Overdue",
+                    TodayGroup::Today => "Today",
+                    TodayGroup::NextSevenDays => "Next 7 days",
+                    TodayGroup::Later => "Later",
+                    TodayGroup::NoDate => "No date",
+                };
+                assert_eq!(heading.map(|row| row.trim()), Some(group), "{shown:#?}");
+                // A window with the whole frame says how many tasks are beyond it.
+                if shown.len() == frame.lines.len() {
+                    let count = |arrow: &str| {
+                        let row = shown.iter().find_map(|row| row.trim().strip_prefix(arrow));
+                        row.map_or(0, |row| {
+                            row.split(' ').next().unwrap().parse::<usize>().unwrap()
+                        })
+                    };
+                    let listed = shown.iter().filter(|row| is_task(row)).count();
+                    assert_eq!(count("↑ ") + listed + count("↓ "), 60, "{shown:#?}");
+                } else {
+                    let position = format!("  {} of 60", selected + 1);
+                    assert!(shown.contains(&position.as_str()), "{shown:#?}");
+                }
+            }
+        }
+    }
+}
+
+/// The question whether to delete a task names it and offers both answers at every width, in
+/// place of the key hints.
+#[test]
+fn the_delete_question_names_the_task_at_every_width() {
+    let mut task = stale_task(5);
+    task.description = "Submit the camera-ready abstract".into();
+    let tasks = [task];
+    let bottom = |width| {
+        let today = TodayView {
+            footer: Footer::ConfirmDelete,
+            ..today_view(&tasks, 0)
+        };
+        let triage = TriageView {
+            footer: Footer::ConfirmDelete,
+            ..triage_view(&tasks, 0, None)
+        };
+        let env = RenderEnv::plain(width);
+        let [today, triage] = [
+            render_today_selection(&today, env).lines,
+            render_triage_selection(&triage, env).lines,
+        ]
+        .map(|lines| {
+            let at = lines.iter().position(|l| l.contains("Delete")).unwrap();
+            lines[at..].to_vec()
+        });
+        assert_eq!(today, triage);
+        today
+    };
+    assert_eq!(
+        bottom(80),
+        ["  ⚠ Delete #5 Submit the camera-ready abstract? [y] yes · [Esc] keep it"]
+    );
+    assert_eq!(
+        bottom(60),
+        ["  ⚠ Delete #5 Submit the camera-re…? [y] yes · [Esc] keep it"]
+    );
+    assert_eq!(
+        bottom(40),
+        [
+            "  ⚠ Delete #5 Submit the camera-ready …?",
+            "  [y] yes · [Esc] keep it"
+        ]
+    );
+    for width in 24..=130 {
+        let rows = bottom(width);
+        assert!(rows[0].starts_with("  ⚠ Delete #5 Submit"), "{rows:?}");
+        assert!(
+            rows.last().unwrap().contains("[y] yes · [Esc] "),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| display_width(row) <= width),
+            "{width}: {rows:?}"
+        );
+    }
+}
+
+/// A message wraps instead of losing its end, and never tears `[u] undo` apart.
+#[test]
+fn a_status_message_wraps_and_keeps_its_undo_hint() {
+    let late = StatusMessage::warning(
+        "Waits until Wed Dec 30, after its due date Fri Dec 25: Send draft to the editor",
+    )
+    .with_undo();
+    let tasks = [stale_task(1)];
+    let rows = |width: usize| {
+        let view = TodayView {
+            status: Some(&late),
+            ..today_view(&tasks, 0)
+        };
+        let lines = render_today_selection(&view, RenderEnv::plain(width)).lines;
+        let end = lines.iter().position(String::is_empty).unwrap();
+        lines[1..end].to_vec()
+    };
+    assert_eq!(
+        rows(60),
+        [
+            "  ⚠ Waits until Wed Dec 30, after its due date Fri Dec 25:",
+            "    Send draft to the editor · [u] undo",
+        ]
+    );
+    for width in 24..=130 {
+        let rows = rows(width);
+        assert!(rows.last().unwrap().ends_with("[u] undo"), "{rows:?}");
+        assert!(rows.iter().all(|row| display_width(row) <= width));
+        let words = rows.join(" ").replace(" · ", " ");
+        assert_eq!(
+            words.split_whitespace().collect::<Vec<_>>().join(" "),
+            format!("⚠ {} [u] undo", late.text)
+        );
+    }
+}
+
+/// Without a task Today says so and names what to do next; Triage says that it is through.
+#[test]
+fn empty_lists_name_the_next_step() {
+    let today = |scope, show_project| {
+        let view = TodayView {
+            scope,
+            show_project,
+            ..today_view(&[], 0)
+        };
+        let frame = render_today_selection(&view, RenderEnv::plain(80));
+        // `u` still takes back the change that emptied the list.
+        assert!(frame.layout((80, 24)).can_act);
+        frame.lines
+    };
+    assert_eq!(
+        today("paper", false),
+        [
+            "◆ Today  [paper] · 0 open",
+            "",
+            "  No open tasks in paper.",
+            "  Add one with `taskvoice add \"Send draft\"`, or see every project with",
+            "  `taskvoice today --all`.",
+            "",
+            "  [u] undo · [q] quit · [?] more",
+        ]
+    );
+    assert_eq!(
+        today("all projects", true)[2..4],
+        [
+            "  No open tasks in any project.",
+            "  Add one with `taskvoice add \"Send draft\"`.",
+        ]
+    );
+    let tasks = [stale_task(1), stale_task(2)];
+    assert_eq!(
+        render_triage_frame(&triage_view(&tasks, 2, None), RenderEnv::plain(80)),
+        [
+            "◆ Triage  [paper] · 2 of 2",
+            "",
+            "  ✓ That was the last task.",
+            "",
+            "  [Enter] quit · [k] back · [u] undo · [?] more",
+        ]
+    );
+}
+
+/// Triage names the age and, only where it is not the list's own, the project; a task touched
+/// today has no age.
+#[test]
+fn triage_shows_the_age_and_another_project_of_a_task() {
+    let now = wednesday(10, 0);
+    let mut tasks = [stale_task(12), stale_task(3)];
+    tasks[0].modified = Some(stored(at((2026, 11, 8), (9, 0, 0))));
+    tasks[1].modified = Some(stored(wednesday(9, 0)));
+    tasks[1].project = Some("home".into());
+    let card = |index| {
+        let view = triage_view(&tasks, index, None);
+        let lines = render_triage_frame(&view, plain_at(now, 80));
+        lines[..lines.len() - 2].to_vec()
+    };
+    assert_eq!(
+        card(0),
+        [
+            "◆ Triage  [paper] · 1 of 2",
+            "",
+            "  #12  Task number 12",
+            "       untouched 45 days",
+        ]
+    );
+    assert_eq!(card(1)[2..], ["  #3  Task number 3", "      project home"]);
+}
+
+/// Colour marks only what needs attention: in Today the header's icon, what is overdue and what
+/// is active.
+#[test]
+fn today_colours_only_overdue_and_active_tasks() {
+    let now = wednesday(10, 0);
+    let mut tasks = tasks_for_every_group();
+    for task in &mut tasks {
+        task.priority = Some("H".into());
+        task.project = Some("home".into());
+    }
+    arrange_today(&mut tasks, now);
+    let env = RenderEnv {
+        color: true,
+        ..plain_at(now, 100)
+    };
+    let view = TodayView {
+        show_project: true,
+        ..today_view(&tasks, 5)
+    };
+    let lines = render_today_selection(&view, env).lines;
+    let coloured: Vec<String> = lines
+        .iter()
+        .flat_map(|line| line.split("\x1b[").skip(1))
+        .filter_map(|part| part.split_once('m'))
+        .filter(|(code, _)| !matches!(*code, "0" | "39" | "1;39" | "2" | "7" | "1;7" | "7;1"))
+        .map(|(_, text)| text.trim().to_string())
+        .collect();
+    assert_eq!(
+        coloured,
+        [
+            "◆",
+            "Active",
+            "▶ 1h 23m",
+            "Overdue",
+            "7 days ago",
+            "today 09:00"
+        ],
+        "{lines:#?}"
+    );
 }

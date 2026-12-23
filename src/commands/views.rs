@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Days, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::{load_today_tasks, today_order};
@@ -26,14 +26,14 @@ use crate::domain::{
 };
 use crate::history::{RecordedChange, UndoBatch};
 use crate::shutdown::termination_requested;
-use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, format_due_pill, short_id};
+use crate::taskwarrior::{TaskwarriorClient, TaskwarriorError, short_id};
 use crate::tty;
 use crate::ui::input::drain_pending_key_events;
 use crate::ui::line_edit::{LineEdit, LineEditKey};
 use crate::ui::renderer::InlineRenderer;
 use crate::ui::views::{
-    HelpGroup, HelpOverlay, PromptLine, RenderEnv, StatusMessage, TodayView, TriageView,
-    render_today_selection, render_triage_selection, today_viewport_rows,
+    Footer, HelpGroup, HelpOverlay, PromptLine, RenderEnv, StatusMessage, TodayView, TriageView,
+    arrange_today, fit_width, render_today_selection, render_triage_selection,
 };
 use crate::ui::{TerminalGuard, UiContext, count_noun, sanitize_display_text, style};
 
@@ -78,6 +78,22 @@ enum Effect {
     Deferred,
     Reprioritized,
     Deleted,
+}
+
+impl Effect {
+    /// How a task is again once the change is taken back, for the status line.
+    fn undone(self) -> &'static str {
+        match self {
+            Self::Done => "open again",
+            Self::Started => "stopped again",
+            Self::Stopped => "started again",
+            Self::Noted => "note removed",
+            Self::Renamed => "old title",
+            Self::Deferred => "no longer waits",
+            Self::Reprioritized => "old priority",
+            Self::Deleted => "back in the list",
+        }
+    }
 }
 
 /// The priority after `current` in the order H, M, L, none.
@@ -195,52 +211,68 @@ impl ViewAction {
         }
     }
 
-    /// What happened to `task`: a glyph and a phrase for the status line ("✓", "completed Send
-    /// draft"), with dates relative to `now`. `stopped_others` counts the active tasks stopped
-    /// as it started.
+    /// What happened to `task`: a glyph and a phrase for the status line ("⏸", "Waits until Wed
+    /// Dec 30: Send draft"). The fact comes first and the title last, so what is new is read
+    /// first. `stopped_others` counts the active tasks stopped as it started.
     fn report(&self, task: &TwTask, stopped_others: usize, now: DateTime<Local>) -> Report {
-        let title = task.description.as_str();
+        let day = |date: NaiveDate| {
+            let same_year = date.year() == now.year();
+            date.format(if same_year {
+                "%a %b %-d"
+            } else {
+                "%a %b %-d %Y"
+            })
+            .to_string()
+        };
+        let mut title = task.description.as_str();
         let mut late = false;
-        let (glyph, phrase) = match self {
-            Self::Complete => ("✓", format!("completed {title}")),
-            Self::Annotate(_) => ("✎", format!("added a note to {title}")),
-            Self::Rename(new) => ("✎", format!("renamed {title} to {new}")),
+        let (glyph, fact) = match self {
+            Self::Complete => ("✓", "Done".to_owned()),
+            Self::Annotate(_) => ("✎", "Note added".to_owned()),
+            Self::Rename(new) => {
+                title = new;
+                ("✎", "New title".to_owned())
+            }
             Self::Snooze { until } => {
-                let day = format_due_pill(&until.format("%Y-%m-%d").to_string(), now);
-                let stopped = if task.is_active() { "stopped and " } else { "" };
-                // Hidden while its due date passes: said first, before a narrow line is cut.
+                let mut fact = format!("Waits until {}", day(*until));
                 let missed = task
                     .due_iso()
                     .and_then(|due| due.get(..10)?.parse::<NaiveDate>().ok())
-                    .filter(|due| (now.date_naive()..*until).contains(due));
-                late = missed.is_some();
-                let past = missed.map_or_else(String::new, |due| {
-                    format!("past its due date ({}) ", due.format("%a %b %d"))
-                });
-                ("⏸", format!("{stopped}deferred {past}until {day}: {title}"))
+                    .filter(|due| due < until);
+                if let Some(due) = missed {
+                    late = true;
+                    fact.push_str(&format!(", after its due date {}", day(due)));
+                }
+                if task.is_active() {
+                    fact.push_str(", stopped");
+                }
+                ("⏸", fact)
             }
             Self::CyclePriority => match next_priority(task.priority.as_deref()) {
-                Some(Priority::H) => ("▲", format!("raised {title} to P:H")),
-                Some(priority) => ("▼", format!("lowered {title} to P:{}", priority.as_str())),
-                None => ("▼", format!("cleared the priority of {title}")),
+                Some(Priority::H) => ("▲", "Priority H".to_owned()),
+                Some(priority) => ("▼", format!("Priority {}", priority.as_str())),
+                None => ("▼", "No priority".to_owned()),
             },
-            Self::ToggleActive if task.is_active() => ("■", format!("stopped {title}")),
-            Self::ToggleActive if stopped_others > 0 => (
-                "▶",
-                format!(
-                    "started {title}, stopped {}",
-                    count_noun(stopped_others, "other task", "other tasks")
-                ),
-            ),
-            Self::ToggleActive => ("▶", format!("started {title}")),
-            Self::Delete => ("✗", format!("deleted {title}")),
+            Self::ToggleActive if task.is_active() => ("■", "Stopped".to_owned()),
+            Self::ToggleActive if stopped_others > 0 => {
+                let others = count_noun(stopped_others, "other task", "other tasks");
+                ("▶", format!("Started, {others} stopped"))
+            }
+            Self::ToggleActive => ("▶", "Started".to_owned()),
+            Self::Delete => ("✗", "Deleted".to_owned()),
         };
         Report {
             glyph,
-            phrase,
+            phrase: format!("{fact}: {}", short_title(title)),
             late,
         }
     }
+}
+
+/// A title in a status message, long enough to recognise the task by.
+fn short_title(title: &str) -> String {
+    const COLUMNS: usize = 60;
+    fit_width(&sanitize_display_text(title), COLUMNS)
 }
 
 /// What a change did, in words for the status line.
@@ -248,7 +280,7 @@ impl ViewAction {
 struct Report {
     glyph: &'static str,
     phrase: String,
-    /// The task's due date passes while it is deferred: the status line is a warning.
+    /// The task waits until after its due date: the status line is a warning.
     late: bool,
 }
 
@@ -445,7 +477,7 @@ struct Undoable {
     batch_id: String,
     uuid: String,
     effect: Effect,
-    phrase: String,
+    title: String,
 }
 
 /// What the screen did, for the summary printed when it closes.
@@ -502,9 +534,9 @@ impl Session {
             View::Triage => {
                 let mut parts = vec![
                     format!("{} done", self.count(Effect::Done)),
-                    format!("{} deferred", self.count(Effect::Deferred)),
+                    format!("{} waiting", self.count(Effect::Deferred)),
                     format!("{} reprioritized", self.count(Effect::Reprioritized)),
-                    format!("{} dropped", self.count(Effect::Deleted)),
+                    format!("{} deleted", self.count(Effect::Deleted)),
                     format!("{} kept", self.kept.len()),
                 ];
                 parts.extend(counted(&[
@@ -520,7 +552,7 @@ impl Session {
                     (Effect::Done, "done"),
                     (Effect::Started, "started"),
                     (Effect::Stopped, "stopped"),
-                    (Effect::Deferred, "deferred"),
+                    (Effect::Deferred, "waiting"),
                     (Effect::Reprioritized, "reprioritized"),
                     (Effect::Noted, "noted"),
                     (Effect::Renamed, "renamed"),
@@ -604,20 +636,7 @@ pub(super) fn interact(
 ) -> anyhow::Result<Session> {
     let mut renderer = InlineRenderer::full_screen(ui);
     let mut guard = TerminalGuard::enter_full_screen(ui)?;
-    let screen = Screen {
-        view,
-        label: writes.scope.unwrap_or("all projects"),
-        writes,
-        ui,
-        tasks,
-        selected: 0,
-        status: None,
-        mode: Mode::Browse,
-        details: false,
-        undo: Vec::new(),
-        session: Session::default(),
-    };
-    let result = screen.run(&mut renderer);
+    let result = Screen::new(tasks, view, writes, ui).run(&mut renderer);
     let clear = renderer.clear();
     guard.restore();
     let session = result?;
@@ -649,6 +668,28 @@ struct Screen<'a> {
     /// This screen's changes that `u` can take back, the latest last.
     undo: Vec<Undoable>,
     session: Session,
+}
+
+impl<'a> Screen<'a> {
+    /// The screen on its first task: Today's `tasks` go in the order of its groups.
+    fn new(mut tasks: Vec<TwTask>, view: View, writes: ViewWrites<'a>, ui: UiContext) -> Self {
+        if !view.is_triage() {
+            arrange_today(&mut tasks, Local::now());
+        }
+        Self {
+            view,
+            label: writes.scope.unwrap_or("all projects"),
+            writes,
+            ui,
+            tasks,
+            selected: 0,
+            status: None,
+            mode: Mode::Browse,
+            details: false,
+            undo: Vec::new(),
+            session: Session::default(),
+        }
+    }
 }
 
 impl Screen<'_> {
@@ -688,7 +729,7 @@ impl Screen<'_> {
         }
         let env = RenderEnv::new(self.ui, cols);
         let label;
-        let prompt = match &self.mode {
+        let footer = match &self.mode {
             Mode::Prompt { kind, uuid, draft } => {
                 let name = self.position(uuid).map(|at| task_label(&self.tasks[at]));
                 let name = name.unwrap_or_default();
@@ -696,12 +737,13 @@ impl Screen<'_> {
                     PromptKind::Note => format!("Note for {name}"),
                     PromptKind::Title => format!("New title for {name}"),
                 };
-                Some(PromptLine {
+                Footer::Prompt(PromptLine {
                     label: &label,
                     edit: draft,
                 })
             }
-            _ => None,
+            Mode::ConfirmDelete { .. } => Footer::ConfirmDelete,
+            _ => Footer::Keys,
         };
         let frame = match self.view {
             View::Today { waiting, all } => render_today_selection(
@@ -709,12 +751,12 @@ impl Screen<'_> {
                     tasks: &self.tasks,
                     waiting_count: waiting,
                     scope: self.label,
-                    selected: Some(self.selected),
+                    selected: self.selected,
                     show_project: all,
                     status: self.status.as_ref(),
-                    viewport_rows: today_viewport_rows(rows),
+                    rows,
                     details: self.details,
-                    prompt,
+                    footer,
                 },
                 env,
             ),
@@ -724,7 +766,7 @@ impl Screen<'_> {
                     index: self.selected,
                     scope: self.label,
                     status: self.status.as_ref(),
-                    prompt,
+                    footer,
                 },
                 env,
             ),
@@ -873,7 +915,10 @@ impl Screen<'_> {
             }
             Input::Keep if at_end => return Ok(false),
             Input::Keep => self.keep(),
-            Input::Details => self.details = !self.details,
+            Input::Details => {
+                self.status = None;
+                self.details = !self.details;
+            }
             Input::Undo => self.undo_last()?,
             Input::Note | Input::Edit | Input::ConfirmDelete | Input::Change(_) => {
                 self.start_change(input)?;
@@ -924,10 +969,7 @@ impl Screen<'_> {
                 };
             }
             Input::ConfirmDelete => {
-                self.status = Some(StatusMessage::confirmation(format!(
-                    "Delete {}? y deletes, any other key keeps it",
-                    task_label(task)
-                )));
+                self.status = None;
                 self.mode = Mode::ConfirmDelete { uuid };
             }
             Input::Change(action) => self.apply(&action)?,
@@ -995,7 +1037,7 @@ impl Screen<'_> {
                         batch_id: batch.batch_id.clone(),
                         uuid: task.uuid.clone(),
                         effect,
-                        phrase: report.phrase,
+                        title: short_title(&task.description),
                     });
                     status = status.with_undo();
                 }
@@ -1111,11 +1153,12 @@ impl Screen<'_> {
         let View::Today { waiting, .. } = &mut self.view else {
             return Ok(());
         };
-        let (tasks, count) = match reloaded {
+        let (mut tasks, count) = match reloaded {
             Some(open) => today_order(open, Utc::now()),
             None => load_today_tasks(self.writes.tw, self.writes.scope)?,
         };
         *waiting = count;
+        arrange_today(&mut tasks, Local::now());
         self.selected = follow_selection(&tasks, uuid, before);
         self.tasks = tasks;
         Ok(())
@@ -1132,6 +1175,7 @@ impl Screen<'_> {
         };
         let tw = self.writes.tw;
         let before = self.uuids();
+        let undone = format!("Undone, {}: {}", entry.effect.undone(), entry.title);
         self.status = Some(
             match tw.undo_batch(self.writes.state_dir, &entry.batch_id) {
                 Ok(Some(report)) => {
@@ -1141,16 +1185,13 @@ impl Screen<'_> {
                         .first()
                         .or_else(|| report.warnings.first())
                     {
-                        Some(warning) => {
-                            StatusMessage::warning(format!("undone: {} ({warning})", entry.phrase))
-                        }
-                        None => StatusMessage::information(format!("↶ undone: {}", entry.phrase)),
+                        Some(warning) => StatusMessage::warning(format!("{undone} ({warning})")),
+                        None => StatusMessage::information(format!("↶ {undone}")),
                     }
                 }
-                Ok(None) => StatusMessage::information(format!(
-                    "Already undone elsewhere: {}",
-                    entry.phrase
-                )),
+                Ok(None) => {
+                    StatusMessage::information(format!("Already undone elsewhere: {}", entry.title))
+                }
                 Err(TaskwarriorError::UndoIncomplete { reason, .. }) => {
                     StatusMessage::error(format!("Not undone: {reason}"))
                 }
@@ -1427,63 +1468,120 @@ mod tests {
         assert_eq!(follow_selection(&tasks(&["x"]), "zz", &before), 0);
     }
 
-    /// A deferral reads like the other actions: a glyph, then the day it ends as the date pills
-    /// show it.
+    /// Every message starts with what is new about the task, such as the date it now waits for,
+    /// and ends with its title.
     #[test]
-    fn a_deferral_names_the_day_it_ends_after_a_glyph() {
+    fn a_message_starts_with_the_fact_and_ends_with_the_title() {
         use chrono::TimeZone;
-        let task = task("u", "Send draft");
+        let plain = task("u", "Send draft");
         let now = Local
-            .with_ymd_and_hms(2026, 12, 22, 10, 0, 0)
+            .with_ymd_and_hms(2026, 12, 23, 10, 0, 0)
             .single()
             .unwrap();
-        let report = |days| {
-            let until = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap() + ChronoDuration::days(days);
-            ViewAction::Snooze { until }.report(&task, 0, now)
+        let wait = |task: &TwTask, days| {
+            let until = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap() + ChronoDuration::days(days);
+            ViewAction::Snooze { until }.report(task, 0, now)
         };
-        assert_eq!(report(7).glyph, "⏸");
+        assert_eq!(wait(&plain, 7).glyph, "⏸");
+        assert_eq!(wait(&plain, 7).phrase, "Waits until Wed Dec 30: Send draft");
         assert_eq!(
-            report(7).phrase,
-            "deferred until Tue Dec 29 · in 7d: Send draft"
-        );
-        assert_eq!(
-            report(1).phrase,
-            "deferred until Wed Dec 23 · tomorrow: Send draft"
+            wait(&plain, 30).phrase,
+            "Waits until Fri Jan 22 2027: Send draft"
         );
         let started = TwTask {
             start: Some("20261222T080000Z".into()),
-            ..task.clone()
+            ..plain.clone()
         };
-        let report = ViewAction::Snooze {
-            until: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
-        }
-        .report(&started, 0, now);
-        assert_eq!(
-            report.phrase,
-            "stopped and deferred until Tue Dec 29 · in 7d: Send draft"
-        );
+        let report = wait(&started, 7);
+        assert_eq!(report.phrase, "Waits until Wed Dec 30, stopped: Send draft");
         assert!(!report.late);
-        // The due date passes while the task is hidden; one on the day it comes back does not.
+        // The new date is after the due date, which may have passed already; on the day itself it
+        // is not.
         let due = |due: &str| TwTask {
             due: Some(due.into()),
-            ..task.clone()
+            ..plain.clone()
         };
-        let week = ViewAction::Snooze {
-            until: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
-        };
-        let missed = week.report(&due("20261225T120000Z"), 0, now);
-        assert!(missed.late);
-        assert_eq!(
-            missed.phrase,
-            "deferred past its due date (Fri Dec 25) until Tue Dec 29 · in 7d: Send draft"
-        );
-        for on_time in ["20261229T120000Z", "20261215T120000Z"] {
-            assert!(!week.report(&due(on_time), 0, now).late, "{on_time}");
+        for (date, day) in [
+            ("20261225T120000Z", "Fri Dec 25"),
+            ("20261215T120000Z", "Tue Dec 15"),
+        ] {
+            let late = wait(&due(date), 7);
+            assert!(late.late, "{date}");
+            assert_eq!(
+                late.phrase,
+                format!("Waits until Wed Dec 30, after its due date {day}: Send draft")
+            );
         }
-        assert_eq!(
-            ViewAction::ToggleActive.report(&task, 2, now).phrase,
-            "started Send draft, stopped 2 other tasks"
-        );
+        for on_time in ["20261230T120000Z", "20270115T120000Z"] {
+            assert!(!wait(&due(on_time), 7).late, "{on_time}");
+        }
+
+        let phrase = |action: ViewAction, task: &TwTask, others| {
+            let report = action.report(task, others, now);
+            format!("{} {}", report.glyph, report.phrase)
+        };
+        let high = TwTask {
+            priority: Some("H".into()),
+            ..plain.clone()
+        };
+        let low = TwTask {
+            priority: Some("L".into()),
+            ..plain.clone()
+        };
+        for (action, task, others, expected) in [
+            (ViewAction::Complete, &plain, 0, "✓ Done: Send draft"),
+            (ViewAction::Delete, &plain, 0, "✗ Deleted: Send draft"),
+            (ViewAction::ToggleActive, &plain, 0, "▶ Started: Send draft"),
+            (
+                ViewAction::ToggleActive,
+                &plain,
+                2,
+                "▶ Started, 2 other tasks stopped: Send draft",
+            ),
+            (
+                ViewAction::ToggleActive,
+                &started,
+                0,
+                "■ Stopped: Send draft",
+            ),
+            (
+                ViewAction::Annotate("Ask Ana".into()),
+                &plain,
+                0,
+                "✎ Note added: Send draft",
+            ),
+            (
+                ViewAction::Rename("Send the draft".into()),
+                &plain,
+                0,
+                "✎ New title: Send the draft",
+            ),
+            (
+                ViewAction::CyclePriority,
+                &plain,
+                0,
+                "▲ Priority H: Send draft",
+            ),
+            (
+                ViewAction::CyclePriority,
+                &high,
+                0,
+                "▼ Priority M: Send draft",
+            ),
+            (
+                ViewAction::CyclePriority,
+                &low,
+                0,
+                "▼ No priority: Send draft",
+            ),
+        ] {
+            assert_eq!(phrase(action, task, others), expected);
+        }
+        // A long title is cut, never the fact before it.
+        let long = task("u", &"東京 draft ".repeat(40));
+        let report = wait(&long, 7);
+        assert!(report.phrase.starts_with("Waits until Wed Dec 30: 東京"));
+        assert!(report.phrase.ends_with('…'), "{}", report.phrase);
     }
 
     #[test]
@@ -1515,14 +1613,20 @@ mod tests {
         };
         let report = Report {
             glyph: "⏸",
-            phrase: "deferred".into(),
+            phrase: "Waits until Wed Dec 30: Write intro".into(),
             late: false,
         };
         let clean = action_status(&batch(vec![item(None)]), &report);
-        assert_eq!(clean, StatusMessage::information("⏸ deferred"));
+        assert_eq!(
+            clean,
+            StatusMessage::information("⏸ Waits until Wed Dec 30: Write intro")
+        );
         let warned = action_status(&batch(vec![item(Some("annotation failed"))]), &report);
         assert_eq!(warned.severity, Severity::Warning);
-        assert_eq!(warned.text, "deferred (annotation failed)");
+        assert_eq!(
+            warned.text,
+            "Waits until Wed Dec 30: Write intro (annotation failed)"
+        );
     }
 
     fn task(uuid: &str, description: &str) -> TwTask {
@@ -1547,19 +1651,7 @@ mod tests {
     }
 
     fn screen<'a>(view: View, writes: ViewWrites<'a>, tasks: Vec<TwTask>) -> Screen<'a> {
-        Screen {
-            view,
-            writes,
-            ui: UiContext::plain_for_tests(80),
-            label: "views",
-            tasks,
-            selected: 0,
-            status: None,
-            mode: Mode::Browse,
-            details: false,
-            undo: Vec::new(),
-            session: Session::default(),
-        }
+        Screen::new(tasks, view, writes, UiContext::plain_for_tests(80))
     }
 
     /// Fresh Taskwarrior store under `tmp`, without hooks: `(client, state_dir)`.
@@ -1647,7 +1739,7 @@ mod tests {
         today.apply(&ViewAction::Complete).unwrap();
         assert_eq!(
             today.status,
-            Some(StatusMessage::information("✓ completed Alpha").with_undo())
+            Some(StatusMessage::information("✓ Done: Alpha").with_undo())
         );
         assert_eq!(today.tasks[today.selected].uuid, bravo);
 
@@ -1667,7 +1759,7 @@ mod tests {
         today.undo_last().unwrap();
         assert_eq!(
             today.status,
-            Some(StatusMessage::information("↶ undone: completed Alpha"))
+            Some(StatusMessage::information("↶ Undone, open again: Alpha"))
         );
         assert_eq!(get(&tw, &alpha).status, "pending");
         assert_eq!(
@@ -1884,14 +1976,8 @@ mod tests {
         let changed = get(&tw, &plain);
         assert!(!changed.is_active() && changed.is_waiting_now());
         assert_eq!(newest_batch(&state).items.len(), 2);
-        assert!(
-            today
-                .status
-                .as_ref()
-                .unwrap()
-                .text
-                .contains("stopped and deferred")
-        );
+        let status = &today.status.as_ref().unwrap().text;
+        assert!(status.ends_with(", stopped: Plain target"), "{status}");
         today.undo_last().unwrap();
         let restored = get(&tw, &plain);
         assert_eq!((restored.start, restored.wait), (started.start, None));
@@ -1930,7 +2016,7 @@ mod tests {
         assert_eq!(newest_batch(&state).items.len(), 3);
         assert_eq!(
             today.status.as_ref().unwrap().text,
-            "▶ started Third, stopped 2 other tasks"
+            "▶ Started, 2 other tasks stopped: Third"
         );
         assert_eq!(
             today.tasks[today.selected].uuid, third,
@@ -1941,6 +2027,78 @@ mod tests {
         assert!(!get(&tw, &third).is_active());
         assert_eq!(get(&tw, &first).start, started_first);
         assert!(get(&tw, &second).is_active());
+    }
+
+    /// Today goes through its tasks in the order of its groups. After `d`, `w` or `x` the task
+    /// that took the place of the one that left is selected, also in the next group, and after
+    /// the last task the one before it. The message says what happened and `u` takes it back.
+    #[test]
+    fn after_a_task_leaves_today_the_next_one_in_its_place_is_selected() {
+        if !crate::taskwarrior::task_available_for_tests(
+            "after_a_task_leaves_today_the_next_one_in_its_place_is_selected",
+        ) {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (tw, state) = isolated_store(&tmp);
+        let opts = opts();
+        let undated = add(&tw, "Undated", Some(Priority::H));
+        let dated = |description: &str, due: i64| {
+            let uuid = add(&tw, description, None);
+            let due = Local::now().date_naive() + ChronoDuration::days(due);
+            let set = std::process::Command::new("task")
+                .args(tw_rc(&tmp))
+                .args([&uuid, "modify", &format!("due:{due}")])
+                .output()
+                .unwrap();
+            assert!(set.status.success(), "{set:?}");
+            uuid
+        };
+        let far = dated("Far", 40);
+        let soon = dated("Soon", 3);
+        let sooner = dated("Sooner", 2);
+        let missed = dated("Missed", -2);
+        let mut today = today_screen(&tw, writes(&tw, &state, &opts));
+        assert_eq!(
+            today.uuids(),
+            [&missed, &sooner, &soon, &far, &undated].map(String::clone)
+        );
+
+        let wait = ViewAction::Snooze {
+            until: Local::now().date_naive() + ChronoDuration::days(7),
+        };
+        for (leaving, action, message, next) in [
+            (&sooner, ViewAction::Complete, "✓ Done: Sooner", &soon),
+            (&soon, wait.clone(), ": Soon", &far),
+            (&undated, ViewAction::Delete, "✗ Deleted: Undated", &far),
+            (&missed, wait, ": Missed", &far),
+        ] {
+            select(&mut today, leaving);
+            today.apply(&action).unwrap();
+            let status = today.status.clone().unwrap();
+            assert!(status.text.ends_with(message), "{status:?}");
+            assert!(status.undo, "{status:?}");
+            assert_eq!(&today.tasks[today.selected].uuid, next, "{message}");
+        }
+        assert!(
+            today
+                .status
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("Waits until"),
+            "the date comes first: {:?}",
+            today.status
+        );
+        // Taken back, the task is in its place again and selected.
+        today.undo_last().unwrap();
+        assert_eq!(today.uuids(), [&missed, &far].map(String::clone));
+        assert_eq!(today.selected, 0);
+        // A started task moves to the top and stays selected.
+        select(&mut today, &far);
+        today.apply(&ViewAction::ToggleActive).unwrap();
+        assert_eq!(today.uuids(), [&far, &missed].map(String::clone));
+        assert_eq!(today.selected, 0);
     }
 
     /// `x` asks once: only `y` deletes, any other key (Esc and q included) keeps the task and
@@ -1964,10 +2122,9 @@ mod tests {
         );
         for keeps in [key(KeyCode::Esc), press('q'), press('d'), press('Y')] {
             assert!(triage.on_key(press('x'), true).unwrap());
-            assert_eq!(
-                triage.status.as_ref().unwrap().severity,
-                Severity::Confirmation
-            );
+            // The question takes the place of the key hints; no old message stays above it.
+            assert!(matches!(triage.mode, Mode::ConfirmDelete { .. }));
+            assert_eq!(triage.status, None);
             assert!(
                 triage.on_key(keeps, true).unwrap(),
                 "{keeps:?} closed the screen"

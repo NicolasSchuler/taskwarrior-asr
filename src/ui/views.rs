@@ -47,9 +47,9 @@ pub use inbox::{InboxRow, render_inbox_list};
 #[cfg(test)]
 pub use lists::Severity;
 pub use lists::{
-    DigestReport, PromptLine, StatusMessage, TodayView, TriageView, render_digest_markdown,
-    render_findings_table, render_today_frame, render_today_selection, render_triage_selection,
-    today_viewport_rows,
+    DigestReport, Footer, PromptLine, StatusMessage, TodayView, TriageView, arrange_today,
+    render_digest_markdown, render_findings_table, render_today_list, render_today_selection,
+    render_triage_selection,
 };
 pub use review::{
     CardField, CardView, FormView, LEFT_OUT_ROWS, ReviewTargetInfo, ReviewViewState, kind_label,
