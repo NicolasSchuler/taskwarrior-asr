@@ -1413,6 +1413,92 @@ fn today_plain_renders_15_tasks_and_counts_native_waiting_tasks() {
     assert_eq!(status_json["waiting"], 1);
 }
 
+/// Without a task to show, Today and Triage say so and name the command to go on with.
+#[test]
+fn empty_today_and_triage_name_the_next_step() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let run = |args: &[&str]| {
+        let out = env.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let today = run(&["today"]);
+    assert!(
+        today.contains("No open tasks in paper.ablation."),
+        "{today}"
+    );
+    assert!(today.contains("taskvoice add"), "{today}");
+    assert!(today.contains("taskvoice today --all"), "{today}");
+    let everywhere = run(&["today", "--all"]);
+    assert!(everywhere.contains("No open tasks in any project."));
+    assert_eq!(
+        run(&["triage"]),
+        "No open task in paper.ablation has been untouched for 14 days or more.\n\
+         See every open task with `taskvoice today`.\n"
+    );
+    assert_eq!(
+        run(&["triage", "--all", "--stale-days", "1"]),
+        "No open task in any project has been untouched for 1 day or more.\n\
+         See every open task with `taskvoice today --all`.\n"
+    );
+}
+
+/// Only the interactive list is grouped by date: `--json` and `--plain` list the active task, the
+/// overdue ones and then the rest by urgency.
+#[test]
+fn today_json_and_plain_list_active_then_overdue_then_urgent_tasks() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    let project = "project:paper.ablation";
+    env.task(&["add", project, "due:today+30d", "Dated"]);
+    env.task(&["add", project, "Undated"]);
+    env.task(&["add", project, "priority:H", "Undated and urgent"]);
+    env.task(&["add", project, "due:today-9d", "Overdue"]);
+    env.task(&["add", project, "Active"]);
+    env.task(&["5", "start"]);
+    // Whatever its due date adds, the dated task is the least urgent one.
+    env.task(&[
+        "rc.confirmation=0",
+        "config",
+        "urgency.due.coefficient",
+        "-5",
+    ]);
+    let expected = [
+        "Active",
+        "Overdue",
+        "Undated and urgent",
+        "Undated",
+        "Dated",
+    ];
+
+    let json = env.cmd().args(["today", "--json"]).output().unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let listed: Vec<_> = json["ready"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["description"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, expected);
+
+    let plain = env.cmd().args(["today", "--plain"]).output().unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    // One row per task under the title and a blank row.
+    let rows: Vec<_> = plain.lines().skip(2).collect();
+    assert_eq!(rows.len(), expected.len(), "{plain}");
+    for (row, title) in rows.iter().zip(expected) {
+        let text = row.split_once('#').unwrap().1[1..].trim_start();
+        assert!(text.starts_with(title), "{title:?} in {plain}");
+    }
+}
+
 #[tokio::test]
 async fn retry_partial_commit_items_recovery_drop_and_interleaved_isolation() {
     if !task_installed() {

@@ -704,11 +704,11 @@ fn triage_raises_the_priority_reports_the_action_and_allows_undo() {
     term.wait_until("Revisit baseline");
     term.master().write_all(b"p").unwrap();
     // Another priority does not settle the task: its card stays until it is kept.
-    let same = term.wait_until("raised");
+    let same = term.wait_until("Priority H: Revisit baseline");
     assert!(!same.contains("That was the last"), "{same}");
     term.master().write_all(b"n").unwrap();
     // After the last task Triage waits on its end card instead of closing.
-    term.wait_until("That was the last stale task");
+    term.wait_until("That was the last task.");
     term.master().write_all(b"\r").unwrap();
     term.wait_until("1 reprioritized");
     assert!(term.wait_exit().success());
@@ -735,16 +735,16 @@ fn triage_sums_up_what_is_left_after_an_undo() {
     let mut term = Terminal::launch(env.cmd().args(args));
     term.wait_until("Revisit baseline");
     term.master().write_all(b"p").unwrap();
-    term.wait_until("raised");
+    term.wait_until("Priority H: Revisit baseline");
     term.master().write_all(b"u").unwrap();
-    term.wait_until("undone: raised");
+    term.wait_until("Undone, old priority: Revisit baseline");
     term.master().write_all(b"\r").unwrap();
-    term.wait_until("That was the last stale task");
+    term.wait_until("That was the last task.");
     term.master().write_all(b"\r").unwrap();
     let (status, left) = term.output_until_exit();
     assert!(status.success());
     assert!(
-        left.contains("0 reprioritized · 0 dropped · 1 kept"),
+        left.contains("0 reprioritized · 0 deleted · 1 kept"),
         "{left:?}"
     );
 
@@ -756,33 +756,40 @@ fn triage_sums_up_what_is_left_after_an_undo() {
     assert!(!left.contains("Triage: "), "{left:?}");
 }
 
-/// `G` goes to the last task, and hiding a task until after it is due says so.
+/// Today groups its tasks by their due dates, whatever their urgency. `G` goes to the last one,
+/// and a task that waits until after it is due says so.
 #[test]
-fn today_goes_to_the_last_task_and_warns_about_a_deferral_past_its_due_date() {
+fn today_goes_to_the_last_task_and_warns_about_a_wait_past_its_due_date() {
     if !task_installed() {
         return;
     }
     let env = IsolatedEnv::new("unused", "unused");
-    env.task(&[
-        "add",
-        "project:paper.ablation",
-        "priority:H",
-        "First of all",
-    ]);
-    env.task(&["add", "project:paper.ablation", "Second to none"]);
     let last = "Send the review";
-    // The lowest urgency of the three, although it is due before the week is over.
-    env.task(&["add", "project:paper.ablation", "due:today+3d", last]);
-    env.task(&[
-        "rc.confirmation=0",
-        "config",
-        "urgency.due.coefficient",
-        "-5",
-    ]);
+    for (due, priority, description) in [
+        ("due:today+3d", "priority:H", last),
+        ("due:today+2d", "priority:M", "Second to none"),
+        ("due:today-2d", "priority:L", "First of all"),
+    ] {
+        env.task(&["add", "project:paper.ablation", due, priority, description]);
+    }
     let mut term = Terminal::launch(env.cmd().arg("today"));
-    term.wait_until(last);
+    let shown = term.wait_until("[q] quit");
+    let at = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("no {text:?} in {shown:?}"))
+    };
+    let order = [
+        "Overdue",
+        "First of all",
+        "Next 7 days",
+        "Second to none",
+        last,
+    ];
+    assert!(order.map(at).is_sorted(), "{shown:?}");
     term.master().write_all(b"Gw").unwrap();
-    term.wait_until("⚠ deferred past its due date");
+    let waits = term.wait_until("after its due date");
+    assert!(waits.contains("Waits until "), "{waits:?}");
     term.master().write_all(b"q").unwrap();
     assert!(term.wait_exit().success());
     for task in env.export() {
@@ -792,6 +799,47 @@ fn today_goes_to_the_last_task_and_warns_about_a_deferral_past_its_due_date() {
             "{task}"
         );
     }
+}
+
+/// `x` asks in place of the key hints and names the task. Esc keeps it; `y` deletes it and
+/// selects the task that took its place, which the next key acts on.
+#[test]
+fn deleting_in_today_names_the_task_and_selects_the_next_one() {
+    if !task_installed() {
+        return;
+    }
+    let env = IsolatedEnv::new("unused", "unused");
+    for description in ["Alpha", "Beta", "Gamma"] {
+        env.task(&["add", "project:paper.ablation", "due:today+2d", description]);
+    }
+    env.task(&["add", "project:paper.ablation", "Undated"]);
+    let mut term = Terminal::launch(env.cmd().arg("today"));
+    term.wait_until("Undated");
+    term.master().write_all(b"jx").unwrap();
+    term.wait_until("Delete #2 Beta? [y] yes · [Esc] keep it");
+    term.master().write_all(b"\x1b").unwrap();
+    term.wait_until("Kept");
+    term.master().write_all(b"xy").unwrap();
+    term.wait_until("Deleted: Beta · [u] undo");
+    term.master().write_all(b"d").unwrap();
+    term.wait_until("Done: Gamma · [u] undo");
+    term.master().write_all(b"q").unwrap();
+    assert!(term.wait_exit().success());
+    let mut left: Vec<_> = env
+        .export()
+        .iter()
+        .map(|t| format!("{} {}", t["description"], t["status"]).replace('"', ""))
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "Alpha pending",
+            "Beta deleted",
+            "Gamma completed",
+            "Undated pending"
+        ]
+    );
 }
 
 /// The `done` picker lists matches by their own number, and that number is the answer: it never
@@ -881,11 +929,11 @@ fn undo_in_today_reverts_its_own_change_and_not_a_later_one_from_another_termina
     let mut term = Terminal::launch(env.cmd().arg("today"));
     term.wait_until("Book room");
     term.master().write_all(b"d").unwrap();
-    term.wait_until("completed Send draft · u undo");
+    term.wait_until("Done: Send draft · [u] undo");
     let elsewhere = env.cmd().args(["done", "Book", "room"]).output().unwrap();
     assert!(elsewhere.status.success(), "{elsewhere:?}");
     term.master().write_all(b"u").unwrap();
-    term.wait_until("undone: completed Send draft");
+    term.wait_until("Undone, open again: Send draft");
     term.master().write_all(b"q").unwrap();
     assert!(term.wait_exit().success());
     let status = |description: &str| {
@@ -922,7 +970,7 @@ fn esc_in_the_note_prompt_cancels_the_note_and_keeps_today_open() {
     term.master().write_all(b"\x1b").unwrap();
     term.wait_until("No note added.");
     term.master().write_all(b"aChecked with Ana\r").unwrap();
-    term.wait_until("added a note to Send draft");
+    term.wait_until("Note added: Send draft");
     // Enter now opens the details, which show the note.
     term.master().write_all(b"\r").unwrap();
     term.wait_until("Checked with Ana");
@@ -969,7 +1017,7 @@ fn termination_at_plain_review_preserves_the_saved_capture() {
 }
 
 #[test]
-fn wrapped_today_selection_is_visible_and_completion_adds_no_note() {
+fn a_long_today_list_keeps_its_selection_visible_and_completion_adds_no_note() {
     if !task_installed() {
         return;
     }
@@ -2423,7 +2471,7 @@ fn the_field_being_typed_in_stays_on_a_small_screen() {
     );
     term.resize(40, 10);
     // The first line of the smaller frame: keys count again once it is drawn.
-    let mut shown = term.wait_until("1/1 · …");
+    let mut shown = term.wait_until("1 of 1");
     // Tab opens the title; five more go to the last field.
     term.master()
         .write_all(b"\t\t\t\t\t\tcamera-ready")

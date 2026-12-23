@@ -32,10 +32,9 @@ use crate::taskwarrior::{TaskwarriorClient, retry_alone, short_id};
 use crate::text::search::{FindingFilter, SearchQuery, branch_of_git_ref};
 use crate::toggle::{RecordingNow, current_recording};
 use crate::ui::views::{
-    DigestReport, RenderEnv, TodayView, render_digest_markdown, render_findings_table,
-    render_today_frame,
+    DigestReport, RenderEnv, render_digest_markdown, render_findings_table, render_today_list,
 };
-use crate::ui::{sanitize_display_text, style};
+use crate::ui::{count_noun, sanitize_display_text, style};
 use views::View;
 
 pub fn run_today_flow(
@@ -77,27 +76,13 @@ pub fn run_today_flow(
     // The list is this command's output: with stdout redirected it is printed, not shown in
     // the interactive view.
     if !ui.interactive_lists || tasks.is_empty() {
-        let mut lines = render_today_frame(
-            &TodayView {
-                tasks: &tasks,
-                waiting_count,
-                scope: scope_label,
-                selected: None,
-                show_project: scope_project.is_none(),
-                status: None,
-                viewport_rows: tasks.len(),
-                ..TodayView::default()
-            },
-            RenderEnv {
-                color: ui.stdout_color,
-                ..RenderEnv::new(ui, ui.width)
-            },
+        let lines = render_today_list(
+            &tasks,
+            waiting_count,
+            scope_label,
+            scope_project.is_none(),
+            RenderEnv::stdout(ui),
         );
-        // Drop the trailing blank line and key-hint bar: without the interactive view no key
-        // does anything.
-        if lines.len() >= 2 {
-            lines.truncate(lines.len() - 2);
-        }
         writeln!(io::stdout().lock(), "{}", lines.join("\n"))?;
         if let Some(hint) = failed_captures_hint(count_failed_captures(state_dir)) {
             writeln!(
@@ -181,8 +166,15 @@ pub fn run_triage_flow(
     if stale.is_empty() {
         writeln!(
             io::stdout().lock(),
-            "No stale tasks (untouched ≥{}d) in {scope_label}.",
-            args.stale_days
+            "No open task in {} has been untouched for {} or more.\n\
+             See every open task with `taskvoice today{}`.",
+            scope_project.unwrap_or("any project"),
+            count_noun(usize::try_from(args.stale_days)?, "day", "days"),
+            if scope_project.is_none() {
+                " --all"
+            } else {
+                ""
+            }
         )?;
         return Ok(());
     }

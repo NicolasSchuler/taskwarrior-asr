@@ -234,21 +234,28 @@ impl MeasuredFrame {
             spare -= self.heights[0];
         }
         self.push_cut(&mut out, frame.status.clone(), status_rows);
-        let position = format!("  {}/{} · …", frame.selected + 1, frame.total);
-        out.lines.push(truncated(&position, self.cols, 1));
-        out.rows += 1;
+        if frame.total > 0 {
+            let position = format!("  {} of {}", frame.selected + 1, frame.total);
+            out.lines.push(truncated(&position, self.cols, 1));
+            out.rows += 1;
+        }
 
         let window = self.neighboring_cards(&frame.cards, slot, spare);
         // Keep the beginning of an exceptionally long task or preview, but for what a field
         // being typed in further down needs. The final row always belongs to the controls, even
         // when the selection alone fills the rest.
-        let left_out = self.above_field(&selected, &frame.fields, self.max_rows - 1 - out.rows);
-        for index in window.filter(|index| !left_out.contains(index)) {
-            let remaining = self.max_rows - 1 - out.rows;
-            if remaining == 0 {
-                break;
+        let room = self.max_rows - 1 - out.rows;
+        if frame.fields.is_empty() {
+            self.push_cut(&mut out, window, room);
+        } else {
+            let left_out = self.above_field(&selected, &frame.fields, room);
+            for index in window.filter(|index| !left_out.contains(index)) {
+                let remaining = self.max_rows - 1 - out.rows;
+                if remaining == 0 {
+                    break;
+                }
+                self.push(&mut out, index, remaining);
             }
-            self.push(&mut out, index, remaining);
         }
         self.push(&mut out, self.lines.len() - 1, 1);
         out
