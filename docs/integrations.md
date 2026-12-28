@@ -10,6 +10,7 @@ Choose how to start a capture from your keyboard and where to see the result.
 | Remember the last repository and see a reminder | [Shell hook](#shell-aliases-and-the-repository-hook) |
 | See a repository's open tasks in my prompt or status bar | [Prompt and status bar](#show-tasks-in-your-prompt-or-status-bar) |
 | Track time when I start and stop tasks | [Timewarrior](#track-time-with-timewarrior) |
+| Run custom validation or rules when tasks are saved | [Taskwarrior hooks](#customize-saves-with-taskwarrior-hooks) |
 | Complete commands with <kbd>Tab</kbd> and read man pages | [Tab completion and man pages](#tab-completion-and-man-pages) |
 | Change what appears on my desktop | [Notifications](#desktop-notifications) |
 
@@ -220,6 +221,10 @@ Claude Code runs it again when a new answer arrives. To refresh it on a timer as
 
 1. Install the hook as [Timewarrior's guide](https://timewarrior.net/docs/taskwarrior/) describes: copy `on-modify.timewarrior` into Taskwarrior's hook folder (usually `~/.task/hooks`) and make it executable.
 2. Check it. The "Timewarrior hook" row of `taskvoice doctor --all` says whether the hook is in Taskwarrior's hook folder (`hooks.location`, or `hooks` inside the data folder) and whether Taskwarrior will run it. taskvoice looks for the file and never runs it.
+
+## Customize saves with Taskwarrior hooks
+
+Because taskvoice writes through `task`, Taskwarrior’s own `on-add`, `on-modify` and `on-exit` hooks run on every saved task and finding. Use them for custom validation, automatic tagging or post-save sync without needing a separate taskvoice plugin. New tasks and their notes arrive together in one `task import`, so `on-add` hooks see the full task; if a hook modifies a field or refuses a save, taskvoice reports it on the receipt ([If Taskwarrior reports an error](undo-and-retry.md#if-taskwarrior-reports-an-error)).
 
    ```bash
    taskvoice doctor --all --skip-mic --skip-asr --skip-llm

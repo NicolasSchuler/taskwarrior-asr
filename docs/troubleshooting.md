@@ -6,13 +6,18 @@ Find the symptom or message you see and follow its steps.
 | --- | --- |
 | A command stopped during a write | [Check for changes before retrying](#a-command-stopped-during-a-write) |
 | The task is in the wrong project | [Check the repository and move it](#a-task-went-to-the-wrong-project) |
-| Taskwarrior or the config file is missing | [Check setup](#setup) |
-| "written by a newer taskvoice" | [Use one version](#written-by-a-newer-taskvoice) |
-| A server is not reachable | [Check the connection](#cannot-connect) or [a timeout](#timeouts) |
-| A server refuses the key, address or model | [Check credentials](#authentication-fails-401-or-403) or [the URL and model](#not-found-404) |
-| The microphone or shortcut is silent | [Check the input](#microphone) or [the hotkey environment](#hotkey) |
-| I got one task containing everything I said | [Check the language model](#every-capture-becomes-one-task-with-your-raw-words) |
+| Taskwarrior, `~/.taskrc`, or the config file is missing or rejected | [Check setup](#setup) |
+| A setting in `config.toml` seems ignored | [Check unknown keys and overrides](#a-setting-in-your-config-file-seems-ignored) |
+| “refusing to … (pass `--yes` …)” | [Running without a terminal](#refusing-to--pass---yes-) |
+| “written by a newer taskvoice” | [Use one version](#written-by-a-newer-taskvoice) |
+| A server is not reachable or timed out | [Check the connection](#cannot-connect) or [a timeout](#timeouts) |
+| A server refuses the key, address, model or TLS certificate | [Check credentials](#authentication-fails-401-or-403), [URL and model](#not-found-404) or [TLS](#tls-errors) |
+| The microphone is silent, missing or disconnects | [Check the microphone](#microphone) |
+| The global hotkey does nothing or missed a change | [Check the hotkey](#hotkey) |
+| I got one task containing everything I said, or an empty answer | [Check language model output](#language-model-output) |
 | I can’t find what I said | Run `taskvoice inbox`: captures that failed or wait for you are there |
+| A meeting failed to save tasks, or a coding agent / `import` misbehaved | [Meeting recovery](meetings.md#when-writing-tasks-fails), [coding-agent checks](coding-agents.md#check-the-connection), or [import rules](integrations.md#import-recordings-from-a-synced-folder) |
+| A Git worktree or bare repo picked an unexpected project | [Worktrees and repository rules](projects.md#worktrees) |
 | Captures take too long | [Measure each step](#slow-captures) |
 
 ## Start with doctor
@@ -313,7 +318,7 @@ Check the affected tasks in Taskwarrior before repeating a command whose receipt
 - **Taskwarrior's active context is ignored.** Scoping comes from the project only ([How taskvoice picks a project](projects.md)).
 - **`--file` sends the audio in one request,** except WAV files given to `meeting`, which are split. WAV files are converted to 16 kHz mono first; very long compressed files depend on your speech server's limits.
 - **Notification failures are silent.** Notifications need Kitty, `osascript` (macOS) or `notify-send` (Linux).
-- **Only macOS and Linux are supported.** A build for another system, such as Windows, stops with a compile error, because the capture locks, the hotkey's stop signal and terminal hang-up detection exist only for Unix-like systems.
+- **Only macOS and Linux are supported.** A build for another system, such as Windows, stops with a compile error, because the capture locks, the hotkey's stop signal and terminal hang-up detection exist only for Unix-like systems. Inside WSL2 on Windows, taskvoice builds and runs as Linux for typed captures, direct commands, `--file` audio and MCP; live microphone capture and desktop hotkeys depend on WSL audio and windowing setup and are untested.
 - **Some files stay until you remove them.** Waiting captures stay until you save or discard them. Meeting sessions and Markdown have [separate deletion options](meetings.md#delete-a-meeting). Cooldown stamps also persist. See [Delete your data](privacy.md#delete-your-data).
 
 Next: [Connect your servers](connect-servers.md) · [Undo changes and recover failed captures](undo-and-retry.md) · [Configuration](configuration.md)

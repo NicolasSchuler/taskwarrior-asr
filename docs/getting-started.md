@@ -214,7 +214,7 @@ If you discarded the capture or the receipt says undo is unavailable, the previe
 
 ## Other ways to install
 
-taskvoice runs on macOS and Linux only: a build for another system, such as Windows, stops with a compile error. The project tests on macOS and Ubuntu.
+taskvoice runs on macOS and Linux only: a build for another system, such as Windows, stops with a compile error. The project tests on macOS and Ubuntu. On Windows, WSL2 runs Linux binaries and works for typed captures, direct commands, `--file` audio and MCP; live microphone capture and desktop hotkeys depend on WSL audio and windowing setup and are untested.
 
 ### Prebuilt binaries, `.deb` and `.rpm`
 

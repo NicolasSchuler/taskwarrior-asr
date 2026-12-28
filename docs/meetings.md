@@ -44,7 +44,7 @@ The screen shows the time, how loud the sound is and the last words heard. It sa
 - Each chunk goes to the server with your vocabulary, the attendees and the end of the chunk before it, so a sentence cut at the boundary and names said earlier carry over. While you record, chunks go one after the other. What is left when you finish, a `--file` and a reprocess go out up to `meeting.asr_concurrency` at a time (default 2). Set `meeting.asr_concurrency = 1` if your server cannot hold two requests at once. `asr.command` always runs one chunk at a time.
 - taskvoice removes chunk audio after saving a complete transcript unless you set `meeting.keep_audio` or `--keep-audio`. If that fails, taskvoice warns you.
 - If transcribing fails or all the audio is silent, the audio stays on disk, and `meeting reprocess` transcribes it again.
-- A live recording stops by itself at `meeting.max_duration_secs` (`0` means no limit). WAV files passed with `--file` are checked against the same limit.
+- A live recording stops by itself at `meeting.max_duration_secs` (default 14400, four hours; `0` means no limit). WAV files passed with `--file` are checked against the same limit.
 
 `taskvoice config example` prints the defaults. [Configuration](configuration.md) explains how to change them.
 
@@ -155,7 +155,7 @@ Check these locations in order. The first configured destination wins.
 
 Without `-o`, files are named after the date and title, for example `2026-12-10_weekly-sync.md`. taskvoice adds a number if the name is already taken.
 
-taskvoice rewrites or deletes a note only if its header still names the meeting, and never through a symbolic link. If you have replaced the file or changed the header, use `meeting reprocess MEETING_ID -o NEW_PATH` to choose another file.
+taskvoice rewrites or deletes a note only if its header still names the meeting, and never through a symbolic link. If you have replaced the file or changed the header, use `meeting reprocess MEETING_ID -o NEW_PATH` to choose another file (`MEETING_ID` is the ID printed on the note and in [`taskvoice meeting list`](#manage-saved-meetings)).
 
 ## Tasks from a meeting
 

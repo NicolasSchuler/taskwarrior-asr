@@ -157,7 +157,7 @@ taskvoice text -i "only deadlines" "email the reviewers by Friday and maybe tidy
 
 ## Environment variables
 
-Most settings in the config file have a matching environment variable that overrides the file. The four file-only settings (`asr.command`, `asr.extra_fields`, `llm.extra_body` and `behavior.on_event`) have no environment variable and are read only from `config.toml`. Use these naming rules for the rest.
+Most settings in the config file have a matching environment variable that overrides the file. The four file-only settings (`asr.command`, `asr.extra_fields`, `llm.extra_body` and `behavior.on_event`) have no environment variable and are read only from `config.toml`. (When `behavior.on_event` runs your command, taskvoice passes `TASKVOICE_EVENT`, `TASKVOICE_PROJECT`, `TASKVOICE_COUNT` and `TASKVOICE_SOURCE` to it; see [Show the recording in a status bar](integrations.md#show-the-recording-in-a-status-bar).) Use these naming rules for the rest.
 
 - **`TASKVOICE_<SECTION>_<KEY>`** in upper case. For example, `asr.base_url` is `TASKVOICE_ASR_BASE_URL` and `meeting.keep_audio` is `TASKVOICE_MEETING_KEEP_AUDIO`.
 - **`[behavior]` keys drop the section.** For example, `behavior.notify` is `TASKVOICE_NOTIFY` and `behavior.default_due_time` is `TASKVOICE_DEFAULT_DUE_TIME`.

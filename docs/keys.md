@@ -2,7 +2,7 @@
 
 Find the keys of the screen you are on, and what happens to your input when you leave it.
 
-[Recording](#recording) · [Transcribing and sorting](#transcribing-and-sorting) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding) · [Changed keys](#changed-since-022)
+[Recording](#recording) · [Transcribing and sorting](#transcribing-and-sorting) · [Review](#review) · [Meeting](#meeting-recording) · [Today](#today) · [Triage](#triage) · [Plain mode](#plain-mode) · [Discarding](#discarding) · [Changed keys](#changed-keys)
 
 The key bar at the bottom shows the most useful keys. <kbd>?</kbd> lists every key in Review, Today and Triage. When the window is too narrow for `[?]`, the bar ends with `…`; in a very narrow one it keeps only the main action and the way out, such as `[Enter] save · [Esc] discard`. If the window is too small to show the selected task, the keys that change it do nothing until you enlarge it.
 
@@ -200,7 +200,12 @@ When taskvoice asks first, a question replaces the key bar, such as "Discard thi
 
 The command says what is safe, such as "Nothing was saved.", and ends with exit code 0 ([Scripting](scripting.md)).
 
-## Changed since 0.2.2
+## Changed keys
+
+<details>
+<summary>Upgrading from 0.2.2 or 0.1.1? Expand to see which keys changed</summary>
+
+### Changed since 0.2.2
 
 | Screen | Key | 0.2.2 | Now |
 | --- | --- | --- | --- |
@@ -212,7 +217,7 @@ The command says what is safe, such as "Nothing was saved.", and ends with exit 
 | Meeting recording and summary | <kbd>q</kbd> | Nothing | Works like <kbd>Esc</kbd> |
 | Triage | <kbd>p</kbd>, <kbd>a</kbd>, <kbd>e</kbd> | Changed the task and showed the next card | Change the task and stay on its card |
 
-## Changed since 0.1.1
+### Changed since 0.1.1
 
 These are the changes in Today and Triage.
 
@@ -228,5 +233,7 @@ These are the changes in Today and Triage.
 | Both | <kbd>u</kbd>, <kbd>e</kbd>, <kbd>?</kbd> | Nothing | Undo, edit the title, list the keys |
 
 No key that did nothing in 0.1.1 marks a task done or deletes it. Every change needs a fresh key press: holding a key down only moves the selection.
+
+</details>
 
 Next: [Capture and review](capture.md) · [Daily commands](daily-use.md) · [Scripting, JSON output and exit codes](scripting.md)

@@ -19,6 +19,7 @@ Where part of an idea exists, the entry says what and links to it.
 | [Review a capture hands-free](#review-a-capture-hands-free) | Approve a capture away from the keyboard. |
 | [Capture on a phone](#capture-on-a-phone) | Record an idea on the go and review it at your desk. |
 | [Say a pause note](#say-a-pause-note) | Leave a note on where you stopped without typing. |
+| [Rebind interactive keys](#rebind-interactive-keys) | Adapt Review, Today and Triage to non-QWERTY layouts or accessibility needs. |
 
 ## Work from the daily list
 
@@ -83,6 +84,12 @@ Exists: record with any app into a synced folder and run `taskvoice import FOLDE
 `taskvoice pause` would accept the note as speech, like a capture.
 
 Exists: [`pause` and `resume`](daily-use.md#pause-and-resume-a-project) with a typed note or one on standard input.
+
+## Rebind interactive keys
+
+A minimal `[keys]` section in `config.toml` would let you remap navigation and action keys in Review, Today and Triage for non-QWERTY layouts, Vim/Emacs muscle memory or accessibility tools, with the key bar and `?` help overlay showing your active bindings automatically.
+
+Exists: `--plain` and `ui.plain = true` replace full-screen key bindings with line-oriented prompts ([Plain mode](keys.md#plain-mode)).
 
 ## Measured and left out
 

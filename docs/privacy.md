@@ -59,6 +59,7 @@ These limits can change between versions.
 | `ask` with `llm.embedding_model` | The text of 256 tasks and findings that are not cached yet, per question |
 | `digest --summarize` | 40 completed tasks and 40 findings |
 | `doctor` audio check | One second of silence |
+| Undo history (`history.jsonl`) | The newest 2,000 saved batches |
 
 ## Coding agents
 

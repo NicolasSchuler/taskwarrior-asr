@@ -50,6 +50,10 @@ For the options of a specific command, replace `COMMAND` in `taskvoice COMMAND -
 | **Finding** | A searchable note stored as a completed Taskwarrior task. Its tag defaults to `+finding`. Add one with `taskvoice note` and look it up with `taskvoice findings`. |
 | **Project** | The Taskwarrior project a task belongs to. By default it takes its name from the current Git repository. |
 | **Review** | The screen where you check, change or skip what taskvoice proposes before you save it. |
+| **Proposal** | A single task, finding or change the language model suggests from a capture or meeting, shown as one card in Review. |
+| **Receipt** | The summary taskvoice prints after saving or undoing changes, listing each item’s task number, project, warnings and whether undo is available. |
+| **Dry-run** | A preview (`--dry-run`) that checks and prints what a capture or undo would do without changing Taskwarrior or writing files. |
+| **Key bar** | The line of shortcuts at the bottom of an interactive screen, such as `[Enter] save · [Space] skip · [?] keys`. |
 | **Inbox** | The captures that wait for you: those that failed, and those kept for a later Review. `taskvoice inbox` opens them. |
 | **Speech server** | The program or service that turns a recording into words. |
 | **Language model** | The model that sorts your words into tasks and findings. |

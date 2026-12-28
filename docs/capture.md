@@ -69,7 +69,7 @@ taskvoice text "Send the draft tomorrow. The editor needs a PDF."
 
 If you leave out `text` (`taskvoice "Send the draft tomorrow"`), taskvoice asks first whether to turn the words into tasks. A mistyped command such as `taskvoice tody` only gets the command you probably meant, and nothing is sent.
 
-> **Piped input saves automatically.** With no text arguments, `taskvoice text` reads from standard input. A pipe requires `--yes`, which lets the model’s proposals change Taskwarrior without your review. See [running without a terminal](scripting.md#running-without-a-terminal).
+> **Piped input needs `--yes`, which saves without Review.** With no text arguments, `taskvoice text` reads from standard input. Without `--yes` (or `--dry-run`), it refuses before contacting a server; with `--yes`, the model’s proposals change Taskwarrior without your review. See [running without a terminal](scripting.md#running-without-a-terminal).
 
 ## Capture from an audio file
 
@@ -280,7 +280,7 @@ Here `taskvoice import -p paper` queued two phone recordings for the `paper` pro
 
 - Saving removes the capture from the inbox. Leaving Review, or closing the terminal, keeps it there.
 - If a task that a proposal changes was edited, completed or deleted since you spoke, a warning above the items names it.
-- `taskvoice inbox 2 --drop` discards a capture for good. It shows the words and asks first.
+- `taskvoice inbox 2 --drop` discards a capture for good. By number it shows the words and asks first; by file name (`taskvoice inbox NAME --drop`) it discards without asking, for [scripts](scripting.md#waiting-captures).
 - Numbers change when the list does. Scripts [use file names instead](scripting.md#waiting-captures).
 - `taskvoice inbox NAME --yes` saves a capture that failed without Review, where `NAME` is its file name. Queued captures always open in Review.
 
@@ -303,7 +303,7 @@ taskvoice spellings remove LoRA                # forget the one for this project
 
 ## Transcript annotations
 
-By default, taskvoice attaches your words to new tasks and findings as a `transcript: …` note. It leaves out empty text and text that only repeats the title.
+By default, taskvoice attaches your words to new tasks and findings from captures as a `transcript: …` note (tasks from [meetings](meetings.md#tasks-from-a-meeting) get a `meeting:` note instead, never the transcript). It leaves out empty text and text that only repeats the title.
 
 - If you skip an item in Review, the transcript is not attached to the other items, since it may mention the skipped one. The same holds when the items go to different projects. The line above the keys says so.
 - To attach only part of it, press <kbd>E</kbd> and edit the transcript. Text you edited is attached even when you skip an item. Clear the field to attach nothing.

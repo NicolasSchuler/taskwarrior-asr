@@ -2,7 +2,7 @@
 
 Read this to choose your servers and connect taskvoice to them. Typed captures need a language model; to speak instead, add a speech server.
 
-[Typed text only](#text-only-setup) · [Tested setup](#the-tested-setup) · [Presets](#presets-in-taskvoice-init) · [Ollama](#ollama-for-both-roles) · [Local servers](#separate-local-servers) · [OpenAI](#openai) · [API keys](#where-api-keys-go)
+[Typed text only](#text-only-setup) · [Tested setup](#the-tested-setup) · [Presets](#presets-in-taskvoice-init) · [Ollama](#ollama-for-both-roles) · [Local servers](#separate-local-servers) · [OpenAI](#openai) · [Other providers](#other-providers) · [Local command](#transcribe-with-a-local-command) · [API keys](#where-api-keys-go)
 
 ## What each server does
 
@@ -43,7 +43,7 @@ With only `[llm]` set up, `taskvoice doctor` still passes: it counts the speech 
 
 ## The tested setup
 
-The project has tested `taskvoice doctor` with both models on one self-hosted server that requires an API key.
+The project has tested `taskvoice doctor` and captures with both models behind one self-hosted OpenAI-compatible server that requires an API key. Any server exposing `/v1/audio/transcriptions` and `/v1/chat/completions` with the same model IDs uses this layout.
 
 | Server | Model |
 | --- | --- |
@@ -111,7 +111,7 @@ One Ollama server can be both the language model server and the speech server. *
 
 3. Check both without the microphone: `taskvoice doctor --skip-mic`.
 
-Ollama documents WAV input, which is what taskvoice sends, and a limit of about 30 seconds per piece of audio for current models; how longer recordings fare is untested.
+> **Audio length limit (~30 seconds).** Ollama documents WAV input, which is what taskvoice sends, and a limit of about 30 seconds per piece of audio for current models, while taskvoice’s shipped defaults allow 600-second captures (`audio.max_duration_secs`) and 120-second meeting chunks (`meeting.chunk_secs`). If you use Ollama for speech, lower both (for example `audio.max_duration_secs = 25` and `meeting.chunk_secs = 25`, the minimum is 15) or pair Ollama’s language model with a dedicated speech server or [`asr.command`](#transcribe-with-a-local-command). How longer recordings fare on Ollama is untested.
 
 ## Separate local servers
 
@@ -133,7 +133,7 @@ model = "LANGUAGE_MODEL"
 - Replace `SPEECH_PORT` and `LANGUAGE_PORT` with the ports your servers listen on. Use the model names they serve for `SPEECH_MODEL` and `LANGUAGE_MODEL`.
 - If the local server needs no key, remove any old [credentials and environment overrides](configuration.md#api-keys) before sending a request.
 - Use `http://` for a server that does not use TLS.
-- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech server) and `http://127.0.0.1:8080/v1` (language model). `taskvoice config example` prints all defaults.
+- Without a config file, taskvoice expects local servers at `http://127.0.0.1:8081/v1` (speech server) and `http://127.0.0.1:8080/v1` (language model). Older `llama-server` builds and Docker images also default to port `8080`, which matches `[llm]` if you run `llama-server` there, or collides if another service already uses `8080`. `taskvoice config example` prints all defaults.
 
 ## OpenAI
 
@@ -162,6 +162,15 @@ model = "LANGUAGE_MODEL"
    ```bash
    taskvoice doctor --skip-mic
    ```
+
+## Other providers
+
+taskvoice speaks OpenAI-compatible HTTP (`/audio/transcriptions` and `/chat/completions`) and runs local programs via [`asr.command`](#transcribe-with-a-local-command). None of the combinations below has been tested by the project:
+
+- **OpenRouter and Google Gemini:** both expose OpenAI-compatible `/chat/completions` endpoints that work for `[llm]`; pair them with a speech server or `asr.command` for voice captures.
+- **Azure OpenAI:** `base_url` preserves query parameters such as `?api-version=…` ([What base_url means](#what-base_url-means)). Because taskvoice sends credentials as `Authorization: Bearer`, deployments that require an `api-key` header need an OpenAI-compatible proxy or gateway.
+- **`faster-whisper` and `mlx-whisper`:** run them behind an OpenAI-compatible server such as `speaches`, or wrap their CLI in [`asr.command`](#transcribe-with-a-local-command).
+- **Anthropic:** does not expose OpenAI-compatible `/chat/completions` natively; use an OpenAI-compatible proxy or gateway if you want to route captures to Claude models.
 
 ## What base_url means
 
